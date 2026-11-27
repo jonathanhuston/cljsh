@@ -192,7 +192,11 @@ class ZshSession:
     """zsh in a pty with the plugin sourced.
 
     mode "bare1": zsh -f -i with PS1='ZSH> '; "bare2": PS1=$'TOPLINE\\nZSH> ';
-    "real": zsh -i with the user's own configuration. XDG_STATE_HOME,
+    "real": zsh -i with the user's own configuration (a powerlevel10k prompt
+    whose second line starts with "❯", maybe with a right prompt after it). Its
+    startup files are read through a ZDOTDIR in the temp dir that sources the
+    user's own, so the history file (which macOS's /etc/zshrc puts in ZDOTDIR)
+    is the temp dir's and the user's history is left alone. XDG_STATE_HOME,
     XDG_RUNTIME_DIR, TMPDIR and CLJSH_RC (which does not exist) point into a
     temp dir; env adds or overrides variables."""
 
@@ -210,6 +214,13 @@ class ZshSession:
         child_env["XDG_STATE_HOME"] = os.path.join(self.dir, "state")
         child_env["TMPDIR"] = self.dir
         child_env["CLJSH_RC"] = os.path.join(self.dir, "no-cljshrc")
+        if mode == "real":
+            zdot = os.path.join(self.dir, "zdot")
+            os.mkdir(zdot)
+            for name in (".zshenv", ".zshrc"):
+                with open(os.path.join(zdot, name), "w") as f:
+                    f.write(f'[[ -r ~/{name} ]] && source ~/{name}\n')
+            child_env["ZDOTDIR"] = zdot
         for k in ("CLJSH_PREWARM", "CLJSH_JVM_OPTS", "CLJSH_START_TIMEOUT"):
             child_env.pop(k, None)
         child_env.update(env or {})
@@ -222,7 +233,7 @@ class ZshSession:
         self.screen = Screen(rows, cols)
         # A UTF-8 character can be split across two reads.
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
-        self.prompt = "ZSH>"
+        self.prompt = "❯" if mode == "real" else "ZSH>"
         self._sent = False
         self._seen_since_send = False
         self._closed = False
@@ -245,12 +256,7 @@ class ZshSession:
             # The quotes keep the typed line from matching the marker it prints.
             self.send(f"source {PLUGIN}; print -r -- __cljsh_sess''ion_ready__\r")
             self.wait_for_match(r"(?m)^__cljsh_session_ready__$", timeout=30)
-            if mode == "real":
-                def prompt_line():
-                    return self.screen.lines()[self.screen.r][: self.screen.c].rstrip()
-                self.prompt = wait_until(lambda: self._pump(0.05) or prompt_line(), 15)
-            else:
-                self.wait_for_prompt()
+            self.wait_for_prompt()
         except BaseException:
             self.close()
             raise
@@ -312,7 +318,16 @@ class ZshSession:
 
     def _at_prompt(self):
         lines = [ln for ln in self.screen.lines() if ln.strip()]
-        return bool(lines) and lines[-1].rstrip().endswith(self.prompt)
+        if not lines:
+            return False
+        if self.mode != "real":
+            return lines[-1].rstrip().endswith(self.prompt)
+        # "❯", alone or followed by the right prompt (two or more spaces, then
+        # text), on the cursor's line with the cursor just after "❯ ": nothing
+        # has been typed. A typed command is "❯ cmd", one space then text.
+        row = self.screen.lines()[self.screen.r]
+        return (row == lines[-1] and re.fullmatch(r"❯( {2,}\S.*)?", row) is not None
+                and self.screen.c == 2)
 
     def wait_for_prompt(self, timeout=15):
         """Wait until output has arrived since the last send and the last non-blank
