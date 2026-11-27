@@ -73,7 +73,10 @@ _cljsh_launch() {
   mkdir -p -m 700 -- $_cljsh_runtime 2>/dev/null && chmod 700 $_cljsh_runtime || return 1
   local history=${XDG_STATE_HOME:-$HOME/.local/state}/cljsh/history
   mkdir -p -- ${history:h} 2>/dev/null
-  local -a opts=(${=${CLJSH_JVM_OPTS--XX:+UseSerialGC -Xmx1g -XX:TieredStopAtLevel=1}}
+  # A small young generation, and a heap that gives memory back: with a large
+  # classpath (user-level deps) the young generation otherwise grows to a third
+  # of -Xmx and stays resident.
+  local -a opts=(${=${CLJSH_JVM_OPTS--XX:+UseSerialGC -Xmx1g -XX:TieredStopAtLevel=1 -Xms16m -XX:MaxNewSize=32m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30}}
                  --enable-native-access=ALL-UNNAMED)
   rm -f -- $_cljsh_sock
   ( builtin cd -q -- $_cljsh_runtime &&

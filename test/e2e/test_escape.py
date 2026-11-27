@@ -102,6 +102,20 @@ class EscapeTests(unittest.TestCase):
         z.wait_for_match(r"(?m)^nil$"); z.wait_for_prompt()
         self.assertNotEqual(before, pid(z))
 
+    def test_double_tap(self):
+        # Two quick Ctrl-Cs: one report, and the process stays. The screen is
+        # read in the gap, as a terminal would: a Ctrl-C that reaches the zsh
+        # prompt flushes the tty's output queue, so output a harness has not
+        # read yet would be lost.
+        z = self.z
+        before = pid(z)
+        start(z, "Thread/sleep 60000)")
+        z.send("\x03"); z._pump(0.1); z.send("\x03")
+        z.wait_for_match(INTERRUPTED); z._pump(0.5); z.wait_for_prompt()
+        self.assertEqual(1, len(re.findall(INTERRUPTED, z.text())))
+        self.assertNotIn("did not respond", z.text()); self.assertEqual(before, pid(z))
+        form(z, "+ 8 8)", "=> "); z.wait_for_match(r"(?m)^16$"); z.wait_for_prompt()
+
     def test_the_second_counts_from_the_first(self):
         # A Ctrl-C under a second after the first is passed on; one a second or
         # more after the first kills.

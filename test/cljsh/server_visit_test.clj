@@ -64,7 +64,13 @@
     ;; Ctrl-C while the evaluation reads the terminal
     (let [r (tc/run-visit sock [["read-line)" nil] [enter #"read-line\)\n"] [ctrl-c #"Interrupted\."]] {})]
       (is (re-find #"Interrupted\." (:text r)))
-      (is (not (re-find #"InterruptedIOException" (:text r)))))))
+      (is (not (re-find #"InterruptedIOException" (:text r)))))
+    ;; Ctrl-C twice: one report, and the visit still ends with D
+    (dotimes [_ 3]
+      (let [r (tc/run-visit sock [["Thread/sleep 60000)" nil] [enter #"sleep 60000\)\n"] [{:sleep 300} nil]
+                                  [ctrl-c nil] [{:sleep 100} nil] [ctrl-c #"Interrupted\."]] {})]
+        (is (= 1 (count (re-seq #"Interrupted\." (:text r)))) (:text r))))
+    (is (re-find #"(?m)^3$" (:text (tc/run-visit sock [["+ 1 2)" nil] [enter nil]] {}))))))
 
 (deftest history-size-resize-and-big-output
   (tc/with-server [sock {}]

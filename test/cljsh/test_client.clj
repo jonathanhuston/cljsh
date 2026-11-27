@@ -99,8 +99,8 @@
 
 (defn run-visit
   "Send a V frame and play zsh until D. Waits for the => ( prompt, then for
-  each [input wait] step sends input (a string as an I frame, or
-  {:resize [rows cols]} as a W frame) and, if wait is a regex, waits for it
+  each [input wait] step sends input (a string as an I frame,
+  {:resize [rows cols]} as a W frame, or {:sleep ms} to pause) and, if wait is a regex, waits for it
   in the output. With :wait-for-prompt? false the steps start at once, as
   keys typed before the editor is drawn. Returns
   {:text output-without-ANSI :status n}."
@@ -141,9 +141,10 @@
       (when wait-for-prompt? (wait-for #"=> \("))
       (doseq [[input wait] steps]
         (try
-          (if (map? input)
-            (let [[r c] (:resize input)] (protocol/write-frame! out "W" [r c] nil))
-            (protocol/write-frame! out "I" [] (.getBytes ^String input "UTF-8")))
+          (cond
+            (:sleep input) (Thread/sleep (long (:sleep input)))
+            (map? input) (let [[r c] (:resize input)] (protocol/write-frame! out "W" [r c] nil))
+            :else (protocol/write-frame! out "I" [] (.getBytes ^String input "UTF-8")))
           (catch IOException _ nil))      ; the visit may already have ended
         (when wait (wait-for wait)))
       (let [status (deref done 10000 ::timeout)]
