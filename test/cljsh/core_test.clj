@@ -52,7 +52,7 @@
     (shell/set-context! {:cwd (System/getProperty "user.dir") :env {"A" "1"}})
     (let [[r sent] (with-shell* (fn [_ _] {:out d}) #(c/cd d))]
       (is (= d r))
-      (is (= [["c" (str "builtin cd -- '" d "' && print -rn -- \"$PWD\"")]] sent))
+      (is (= [["c" (str "{ builtin cd -- '" d "' } >&2 && print -rn -- \"$PWD\"")]] sent))
       (is (= d (shell/cwd)))
       (is (= (str d "/x.txt") (str (c/path "x.txt"))))
       (is (= "/abs/y" (str (c/path "/abs/y")))))

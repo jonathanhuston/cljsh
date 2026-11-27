@@ -44,7 +44,9 @@
   ([dir]
    (let [target (if (nil? dir) "\"$HOME\"" (shwords/quote-word (str dir)))
          r (shell/request! :capture
-                           (str "builtin cd -- " target " && print -rn -- \"$PWD\""))]
+                           ;; What cd itself prints (cd -, a CDPATH match, a chpwd
+                           ;; hook) goes to stderr: stdout is the new directory only.
+                           (str "{ builtin cd -- " target " } >&2 && print -rn -- \"$PWD\""))]
      (when-not (zero? (:status r))
        (throw (ex-info (str "cd: cannot enter " (or dir "home")) {:dir dir})))
      (let [new-dir (decode r)]
