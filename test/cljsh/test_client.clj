@@ -1,10 +1,12 @@
 (ns cljsh.test-client
   "Plays the zsh side of the protocol against a server running in this JVM."
   (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [cljsh.protocol :as protocol]
             [cljsh.server :as server])
   (:import (java.lang ProcessHandle)
-           (java.io BufferedInputStream BufferedOutputStream ByteArrayOutputStream File)
+           (java.io BufferedInputStream BufferedOutputStream ByteArrayOutputStream File
+                    IOException)
            (java.net StandardProtocolFamily UnixDomainSocketAddress)
            (java.nio.channels SocketChannel)
            (java.nio.file Files)
@@ -84,3 +86,66 @@
           (if (> (System/currentTimeMillis) deadline)
             (throw (ex-info "Timed out waiting for condition" {:timeout-ms timeout-ms}))
             (do (Thread/sleep 20) (recur)))))))
+
+(defn- strip-ansi
+  "Text without ANSI escape sequences or carriage returns."
+  [^String s]
+  (-> s
+      (str/replace #"\u001b\[[0-?]*[ -/]*[@-~]" "")                 ; CSI
+      (str/replace #"\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)" "") ; OSC
+      (str/replace #"\u001b[()][0-9A-Za-z]" "")                      ; charset
+      (str/replace #"\u001b[=>78]" "")                               ; keypad, cursor save
+      (str/replace "\r" "")))
+
+(defn run-visit
+  "Send a V frame and play zsh until D. Waits for the => ( prompt, then for
+  each [input wait] step sends input (a string as an I frame, or
+  {:resize [rows cols]} as a W frame) and, if wait is a regex, waits for it
+  in the output. Returns {:text output-without-ANSI :status n}."
+  [sock steps {:keys [rows cols cwd env on-request]
+               :or {rows 24 cols 80 cwd (System/getProperty "user.dir") env {}
+                    on-request (fn [_ _] {})}}]
+  (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect ch (UnixDomainSocketAddress/of ^String sock))
+    (let [in (BufferedInputStream. (server/channel-input-stream ch))
+          out (BufferedOutputStream. (server/channel-output-stream ch))
+          buf (ByteArrayOutputStream.)
+          text #(strip-ansi (locking buf (.toString buf "UTF-8")))
+          done (promise)
+          reader (doto (Thread.
+                        (fn []
+                          (try
+                            (loop []
+                              (let [{:keys [type fields ^bytes payload] :as frame} (protocol/read-frame! in)]
+                                (case type
+                                  "O" (do (locking buf (.write buf payload)) (recur))
+                                  "X" (let [[id mode] fields
+                                            {:keys [status] :or {status 0} :as answer}
+                                            (on-request mode (String. payload "UTF-8"))]
+                                        (protocol/write-frame! out "R" [id status]
+                                                               (.getBytes (str (if (= "c" mode) (:out answer "") ""))
+                                                                          "UTF-8"))
+                                        (recur))
+                                  "D" (deliver done (parse-long (first fields)))
+                                  (deliver done {:unexpected frame}))))
+                            (catch Throwable e (deliver done {:unexpected e})))))
+                   (.setDaemon true)
+                   (.start))
+          wait-for (fn [re]
+                     (try (wait-until #(or (re-find re (text)) (realized? done)) 10000)
+                          (catch Exception e
+                            (throw (ex-info "Timed out waiting for output" {:wait re :text (text)} e)))))]
+      (protocol/write-frame! out "V" [rows cols] (protocol/encode-context cwd env))
+      (wait-for #"=> \(")
+      (doseq [[input wait] steps]
+        (try
+          (if (map? input)
+            (let [[r c] (:resize input)] (protocol/write-frame! out "W" [r c] nil))
+            (protocol/write-frame! out "I" [] (.getBytes ^String input "UTF-8")))
+          (catch IOException _ nil))      ; the visit may already have ended
+        (when wait (wait-for wait)))
+      (let [status (deref done 10000 ::timeout)]
+        (.join reader 1000)
+        (when-not (integer? status)
+          (throw (ex-info "No D frame from the visit" {:status status :text (text)})))
+        {:text (text) :status status}))))

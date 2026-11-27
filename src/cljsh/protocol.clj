@@ -49,7 +49,7 @@
         (cond
           (neg? b) (if (zero? (.size buf))
                      nil
-                     (throw (protocol-error "EOF inside frame header" {})))
+                     (throw (protocol-error "EOF inside frame header" {:cljsh/eof true})))
           (= b 10) (.toString buf "UTF-8")
           (>= (.size buf) max-header-bytes) (throw (protocol-error "Frame header too long" {}))
           :else (do (.write buf b) (recur)))))))
@@ -77,7 +77,7 @@
                          (throw (protocol-error "Bad payload length" {:header line}))))
               ^bytes payload (.readNBytes in len)]
           (when (< (alength payload) len)
-            (throw (protocol-error "EOF inside frame payload" {:header line})))
+            (throw (protocol-error "EOF inside frame payload" {:header line :cljsh/eof true})))
           {:type type :fields fields :payload payload})
         {:type type :fields fields :payload nil}))))
 

@@ -2,18 +2,25 @@
   "The per-tab Clojure process: listens on a Unix socket, serves one zsh
   request per connection, and exits when its shell is gone."
   (:require [clojure.java.io :as io]
+            [clojure.main]
+            [clojure.string :as str]
             [cljsh.core]
             [cljsh.output :as output]
             [cljsh.protocol :as protocol]
             [cljsh.session :as session]
-            [cljsh.shell :as shell])
-  (:import (java.lang ProcessHandle)
-           (java.io BufferedInputStream BufferedOutputStream InputStream
-                    OutputStream Writer)
+            [cljsh.shell :as shell]
+            [cljsh.terminal :as terminal])
+  (:import (clojure.lang LineNumberingPushbackReader)
+           (java.lang ProcessHandle)
+           (java.io BufferedInputStream BufferedOutputStream ByteArrayOutputStream
+                    InputStream IOException OutputStream Writer)
            (java.net StandardProtocolFamily UnixDomainSocketAddress)
            (java.nio ByteBuffer)
            (java.nio.channels ClosedChannelException ServerSocketChannel SocketChannel)
-           (java.nio.file Files Path)))
+           (java.nio.file Files Path)
+           (java.util.concurrent ArrayBlockingQueue BlockingQueue)
+           (org.jline.terminal Terminal$Signal Terminal$SignalHandler)
+           (org.jline.utils NonBlockingPumpInputStream)))
 
 ;; Plain blocking streams straight on the channel, one per direction, so a
 ;; read blocked on one thread never stops a write from another (the streams
@@ -46,14 +53,21 @@
 
 ;; ---------------------------------------------------------------- startup file
 
+(defn- error-message
+  "The message of an evaluation error, as Clojure's REPL reports its cause."
+  [^Throwable e]
+  (or (some-> e Throwable->map clojure.main/ex-triage :clojure.error/cause)
+      (some-> e ex-message)
+      (some-> e class .getName)))
+
 (defn- load-rc!
   "Load the startup file into `user`; its output and any error are held, in
   the order written."
   [{:keys [session held]} rc]
   (when (and rc (.isFile (io/file rc)))
     ;; The session reports an error as its last write to err, so the latest
-    ;; err write is held back until the next write or the end, when it gets
-    ;; the error prefix if the load failed. After loading, both sinks go
+    ;; err write is held back until the next write or the end, when it is
+    ;; replaced by the one-line error if the load failed. After loading, both sinks go
     ;; straight to the held buffer (for futures started by the file).
     (let [pending (atom nil)
           release! #(when-let [s (first (reset-vals! pending nil))] (output/hold! held s))
@@ -64,51 +78,142 @@
                                        {:out (:writer out) :err (:writer err)
                                         :print-value (fn [_]) :persist? true})]
       (doseq [k [out err]] ((:set-live! k) false))
-      (when-let [s (first (reset-vals! pending nil))]
-        (output/hold! held (if (= :error status) (str "Error in ~/.cljshrc: " s) s))))))
+      (let [s (first (reset-vals! pending nil))]
+        (if (= :error status)
+          (output/hold! held (str "Error in ~/.cljshrc: "
+                                  (error-message (get @(:bindings session) #'*e)) "\n"))
+          (when s (output/hold! held s)))))))
 
 ;; ---------------------------------------------------------------- connections
+
+(defn- report-unexpected!
+  "Log a connection failure to stderr (the server log), unless it is the
+  client going away or the connection being closed."
+  [^Throwable e]
+  (when-not (or (instance? IOException e) (:cljsh/eof (ex-data e)))
+    (.printStackTrace e)))
+
+(defn- put-uninterruptibly!
+  "Put x on q, waiting for room even if interrupted; the interrupt is kept."
+  [^BlockingQueue q x]
+  (loop [interrupted? false]
+    (if (try (.put q x) true (catch InterruptedException _ false))
+      (when interrupted? (.interrupt (Thread/currentThread)))
+      (recur true))))
+
+(defn- frame-writer
+  "Start the one thread that writes to a connection's socket. A thread that
+  has been interrupted (Ctrl-C) must never touch the channel, which would
+  close it, so every other thread only queues frames. Returns
+  {:send! (fn [type fields payload]) :finish! (fn [])}: finish! returns once
+  every queued frame has been written. If a write fails, (on-error) is called
+  once and later frames are dropped."
+  [^OutputStream out on-error]
+  (let [q (ArrayBlockingQueue. 64)
+        end (Object.)
+        t (doto (Thread.
+                 (fn []
+                   (loop [ok? true]
+                     (let [x (.take q)]
+                       (when-not (identical? x end)
+                         (recur (and ok?
+                                     (try (apply protocol/write-frame! out x)
+                                          true
+                                          (catch Throwable e
+                                            (report-unexpected! e)
+                                            (on-error)
+                                            false))))))))
+                 "cljsh-connection-writer")
+            (.setDaemon true)
+            (.start))]
+    {:send! (fn [type fields payload] (put-uninterruptibly! q [type fields payload]))
+     :finish! (fn []
+                (put-uninterruptibly! q end)
+                (loop [] (when-not (try (.join t) true (catch InterruptedException _ false))
+                           (recur))))}))
+
+(defn- frame-reader
+  "Start a thread that reads the client's frames after the first, calling
+  (on-frame frame) for each and (on-end) when the client has gone or the
+  connection has been closed."
+  [^InputStream in on-frame on-end]
+  (doto (Thread.
+         (fn []
+           (try
+             (loop []
+               (when-let [frame (protocol/read-frame! in)]
+                 (on-frame frame)
+                 (recur)))
+             (catch Throwable e (report-unexpected! e)))
+           (on-end))
+         "cljsh-connection-reader")
+    (.setDaemon true)
+    (.start)))
+
+(defn- interrupt-guard
+  "{:interrupt! :disarm!} for the current thread: interrupt! interrupts it
+  until disarm! is called; disarm! also clears a pending interrupt."
+  []
+  (let [t (Thread/currentThread)
+        armed (atom true)]
+    {:interrupt! #(locking armed (when @armed (.interrupt t)))
+     :disarm! #(do (locking armed (reset! armed false)) (Thread/interrupted))}))
+
+(defn- framed-output
+  "An OutputStream that sends what is written as (send! bytes), in chunks
+  of at most chunk-bytes, and on flush."
+  ^OutputStream [send!]
+  (let [chunk-bytes 8192
+        buf (ByteArrayOutputStream. chunk-bytes)
+        emit! #(when (pos? (.size buf))
+                 (send! (.toByteArray buf))
+                 (.reset buf))]
+    (proxy [OutputStream] []
+      (write
+        ([x] (if (bytes? x)
+               (.write ^OutputStream this ^bytes x 0 (alength ^bytes x))
+               (locking buf
+                 (.write buf (int x))
+                 (when (>= (.size buf) chunk-bytes) (emit!)))))
+        ([^bytes bs off len]
+         (locking buf
+           (loop [off (int off) len (int len)]
+             (when (pos? len)
+               (let [n (min len (- chunk-bytes (.size buf)))]
+                 (.write buf bs off n)
+                 (when (>= (.size buf) chunk-bytes) (emit!))
+                 (recur (+ off n) (- len n))))))))
+      (flush [] (locking buf (emit!)))
+      (close [] (.flush ^OutputStream this)))))
+
+(defn- deliver-shell-result! [channel fields payload]
+  (let [[id status] fields]
+    (shell/deliver-result! channel (parse-long id) (parse-long status) payload)))
 
 (defn- eval-connection!
   "Serve an E connection whose first frame has been read."
   [{:keys [session held]} ^InputStream in ^OutputStream out payload]
   (let [{:keys [code] :as ctx} (protocol/decode-eval-payload payload)
-        send-output (fn [fd ^String s]
-                      (protocol/write-frame! out "O" [fd] (.getBytes s "UTF-8")))
-        out-sink (output/sink held #(send-output 1 %))
-        err-sink (output/sink held #(send-output 2 %))
+        channel (atom nil)
+        {:keys [send! finish!]} (frame-writer out #(some-> @channel shell/close-channel!))
+        sink-to (fn [fd] (output/sink held #(send! "O" [fd] (.getBytes ^String % "UTF-8"))))
+        out-sink (sink-to 1)
+        err-sink (sink-to 2)
         out-w (:writer out-sink)
         err-w (:writer err-sink)
-        channel (atom nil)
-        evaluating (atom true)
-        eval-thread (Thread/currentThread)]
+        {:keys [interrupt! disarm!]} (interrupt-guard)]
     (reset! channel
             (shell/make-channel
-             (fn [id mode ^String cmd]
-               (try
-                 (protocol/write-frame! out "X" [id mode] (.getBytes cmd "UTF-8"))
-                 (catch java.io.IOException _
-                   ;; A dead connection: the waiting request sees a closed channel.
-                   (shell/close-channel! @channel))))))
+             (fn [id mode ^String cmd] (send! "X" [id mode] (.getBytes cmd "UTF-8")))))
     ((:set-live! out-sink) true)
     ((:set-live! err-sink) true)
-    (doto (Thread.
-           (fn []
-             (try
-               (loop []
-                 (when-let [{:keys [type fields payload]} (protocol/read-frame! in)]
-                   (when (= "R" type)
-                     (let [[id status] fields]
-                       (shell/deliver-result! @channel (parse-long id) (parse-long status) payload)))
-                   (recur)))
-               (catch Throwable _ nil))
-             ;; Client gone (or connection closed by us after D).
-             (shell/close-channel! @channel)
-             (locking evaluating
-               (when @evaluating (.interrupt eval-thread))))
-           "cljsh-connection-reader")
-      (.setDaemon true)
-      (.start))
+    (frame-reader in
+                  (fn [{:keys [type fields payload]}]
+                    (when (= "R" type) (deliver-shell-result! @channel fields payload)))
+                  (fn []
+                    ;; Client gone (or connection closed by us after D).
+                    (shell/close-channel! @channel)
+                    (interrupt!)))
     (let [status (try
                    (binding [shell/*channel* @channel *out* out-w *err* err-w]
                      (shell/set-context! ctx)
@@ -116,24 +221,92 @@
                                            {:out out-w :err err-w :persist? false
                                             :print-value (fn [v] (.write ^Writer out-w (pr-str v))
                                                            (.write ^Writer out-w "\n"))}))
-                   (finally
-                     (locking evaluating (reset! evaluating false))
-                     (Thread/interrupted)))]
+                   (finally (disarm!)))]
       ((:set-live! out-sink) false)
       ((:set-live! err-sink) false)
       (shell/close-channel! @channel)
-      (protocol/write-frame! out "D" [(if (= :ok status) 0 1)] nil))))
+      (send! "D" [(if (= :ok status) 0 1)] nil)
+      (finish!))))
+
+(def ^:private held-marker ";; --- output from earlier ---\n")
+
+(defn- visit-connection!
+  "Serve a V connection whose first frame has been read: edit one line with
+  rebel-readline on a terminal over the connection, then evaluate it."
+  [{:keys [session held history]} ^InputStream in ^OutputStream out [rows cols] payload]
+  (let [ctx (protocol/decode-context payload)
+        channel (atom nil)
+        {:keys [send! finish!]} (frame-writer out #(some-> @channel shell/close-channel!))
+        term-out (framed-output #(send! "O" [1] %))
+        keys-in (NonBlockingPumpInputStream. 8192)
+        keys-out (.getOutputStream keys-in)
+        term (terminal/make-terminal keys-in term-out (parse-long rows) (parse-long cols)
+                                     (or (not-empty (get (:env ctx) "TERM")) "xterm-256color"))
+        tw (.writer term)
+        show! (fn [^String s] (.write tw s) (.flush tw))
+        show-held! #(let [s (output/drain! held)]
+                      (when (seq s)
+                        (show! (str held-marker s (when-not (str/ends-with? s "\n") "\n")))))
+        sink (output/sink held show!)
+        {:keys [interrupt! disarm!]} (interrupt-guard)]
+    (reset! channel
+            (shell/make-channel
+             (fn [id mode ^String cmd]
+               (.flush tw)
+               (send! "X" [id mode] (.getBytes cmd "UTF-8")))))
+    ;; rebel-readline handles INT itself while editing and restores this after.
+    (.handle term Terminal$Signal/INT (reify Terminal$SignalHandler (handle [_ _] (interrupt!))))
+    (frame-reader in
+                  (fn [{:keys [type fields payload]}]
+                    (case type
+                      "I" (doto keys-out (.write ^bytes payload) (.flush))
+                      "W" (let [[r c] fields] (terminal/resize! term (parse-long r) (parse-long c)))
+                      "R" (deliver-shell-result! @channel fields payload)
+                      nil))
+                  (fn []
+                    (quietly #(.close keys-in))
+                    (shell/close-channel! @channel)
+                    (interrupt!)))
+    (let [status (try
+                   (binding [*out* tw *err* tw] (shell/set-context! ctx))
+                   (show-held!)
+                   (let [line (terminal/read-form-line! term {:ns (session/current-ns session)
+                                                              :history-file history})]
+                     (show-held!)
+                     (if-not line
+                       :ok
+                       (let [w (:writer sink)]
+                         ((:set-live! sink) true)
+                         (binding [shell/*channel* @channel
+                                   *in* (LineNumberingPushbackReader. (.reader term))]
+                           (session/eval-string! session line
+                                                 {:out w :err w :persist? true
+                                                  :print-value (terminal/value-printer term)})))))
+                   (catch Throwable e
+                     ;; The editor itself failed (a bad rebel_readline.edn, say).
+                     (report-unexpected! e)
+                     (quietly #(show! (str "cljsh: " (ex-message e) "\n")))
+                     :error)
+                   (finally
+                     (disarm!)
+                     ((:set-live! sink) false)))]
+      (shell/close-channel! @channel)
+      (quietly #(.flush tw))
+      (quietly #(.close term))
+      (.flush term-out)
+      (send! "D" [(if (= :ok status) 0 1)] nil)
+      (finish!))))
 
 (defn- handle-connection [state ^SocketChannel ch]
   (try
     (let [in (BufferedInputStream. (channel-input-stream ch))
           out (BufferedOutputStream. (channel-output-stream ch))
-          {:keys [type payload]} (protocol/read-frame! in)]
+          {:keys [type fields payload]} (protocol/read-frame! in)]
       (case type
         "E" (eval-connection! state in out payload)
-        "V" (protocol/write-frame! out "D" [1] nil) ; the editor arrives in a later task
+        "V" (visit-connection! state in out fields payload)
         nil))
-    (catch Throwable _ nil) ; malformed first frame or connection lost
+    (catch Throwable e (report-unexpected! e))
     (finally
       (quietly #(.close ch))
       (swap! (:connections state) disj ch))))
@@ -207,7 +380,10 @@
   (into {} (map (fn [[k v]]
                   (case k
                     "--socket" [:socket v]
-                    "--shell-pid" [:shell-pid (parse-long v)]
+                    "--shell-pid" [:shell-pid
+                                   (or (parse-long v)
+                                       (throw (IllegalArgumentException.
+                                               (str "--shell-pid needs a process id, not " v))))]
                     "--history" [:history v]
                     "--rc" [:rc v]
                     (throw (IllegalArgumentException. (str "unknown option " k))))))

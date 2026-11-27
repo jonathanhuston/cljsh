@@ -3,7 +3,7 @@
   (:require [clojure.main :as main]
             [clojure.spec.alpha :as spec])
   (:import (clojure.lang LineNumberingPushbackReader Var)
-           (java.io StringReader)))
+           (java.io InterruptedIOException StringReader)))
 
 (def ^:private persisted-vars
   "The vars clojure.main/with-bindings establishes (see its source in
@@ -35,6 +35,7 @@
 (defn- interrupted? [^Throwable e]
   (or (Thread/interrupted)
       (some #(or (instance? InterruptedException %)
+                 (instance? InterruptedIOException %) ; e.g. reading *in* from a visit's terminal
                  (:cljsh/interrupted (ex-data %)))
             (chain e))))
 

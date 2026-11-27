@@ -1,8 +1,13 @@
 (ns cljsh.server-eval-test
   (:require [clojure.test :refer [deftest is use-fixtures]]
             [cljsh.native :as native]
+            [cljsh.server :as server]
             [cljsh.shell :as shell]
-            [cljsh.test-client :as tc]))
+            [cljsh.test-client :as tc])
+  (:import (java.io ByteArrayOutputStream PrintStream)
+           (java.net StandardProtocolFamily UnixDomainSocketAddress)
+           (java.nio ByteBuffer)
+           (java.nio.channels SocketChannel)))
 
 (def original (System/getProperty "user.dir"))
 
@@ -50,3 +55,29 @@
     (tc/with-server [sock {:shell-pid (.pid p)}]
       (tc/wait-until #(= [0] @(:exits tc/*server*)) 6000)
       (is (= [0] @(:exits tc/*server*))))))
+
+(defn- connect-and-send [sock ^String s]
+  (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect ch (UnixDomainSocketAddress/of ^String sock))
+    (.write ch (ByteBuffer/wrap (.getBytes s "UTF-8")))))
+
+(deftest connection-failures-are-logged-but-a-client-leaving-is-not
+  (let [captured (ByteArrayOutputStream.)
+        original-err System/err]
+    (System/setErr (PrintStream. captured true "UTF-8"))
+    (try
+      (tc/with-server [sock {}]
+        (connect-and-send sock "")               ; client leaves at once
+        (connect-and-send sock "E 5\n(+ 1")     ; client leaves mid-frame
+        (connect-and-send sock "Z 1\n")         ; not a frame type
+        (tc/wait-until #(re-find #"Unknown frame type" (.toString captured "UTF-8")) 5000)
+        (is (= "2\n" (:out (tc/run-eval sock "2" {}))) "still serving"))
+      (finally (System/setErr original-err)))
+    (let [logged (.toString captured "UTF-8")]
+      (is (re-find #"(?m)^clojure\.lang\.ExceptionInfo: Unknown frame type: Z" logged))
+      (is (re-find #"\n\s+at " logged) "with its stack trace")
+      (is (not (re-find #"EOF" logged)) logged))))
+
+(deftest main-rejects-a-bad-shell-pid
+  (is (thrown-with-msg? IllegalArgumentException #"--shell-pid"
+                        (server/-main "--socket" "/nonexistent/s" "--shell-pid" "abc"))))
