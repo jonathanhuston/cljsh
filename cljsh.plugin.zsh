@@ -29,6 +29,10 @@ _cljsh_lost_contact() {
   _cljsh_tell $msg
 }
 
+_cljsh_no_terminal() {
+  print -ru2 -- 'cljsh: cannot use the terminal'
+}
+
 # ---------------------------------------------------------------- the process
 
 # Set the runtime paths, which depend only on the main shell's pid ($$ is
@@ -251,23 +255,50 @@ _cljsh_converse() {
   emulate -L zsh
   setopt localoptions no_multibyte
   local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to _cljsh_midline=0 _cljsh_keys
-  local -i _cljsh_winched=0
+  local -i _cljsh_failures=0
+  local -F _cljsh_waited _cljsh_size_due=0
+  # The size the V frame gave.
+  local _cljsh_size="$LINES $COLUMNS" _cljsh_new_size
   local -a _cljsh_fields
   local -A _cljsh_ready
-  [[ $_cljsh_cmode == visit ]] && trap '_cljsh_winched=1' WINCH
   while true; do
     if [[ $_cljsh_cmode == visit ]]; then
-      if (( _cljsh_winched )); then
-        _cljsh_winched=0
-        print -rn -u $_cljsh_conn -- "W $LINES $COLUMNS"$'\n' 2>/dev/null
+      # zsh runs no WINCH trap (and does not update $COLUMNS) while a builtin
+      # such as zselect waits, so the size is polled, twice a second at most.
+      if (( EPOCHREALTIME >= _cljsh_size_due )); then
+        _cljsh_size_due=$(( EPOCHREALTIME + 0.5 ))
+        _cljsh_new_size=$(stty size <&$_cljsh_tty 2>/dev/null)
+        if [[ $_cljsh_new_size == <1->' '<1-> && $_cljsh_new_size != $_cljsh_size ]]; then
+          _cljsh_size=$_cljsh_new_size
+          print -rn -u $_cljsh_conn -- "W $_cljsh_size"$'\n' 2>/dev/null
+        fi
       fi
-      # Interrupted by a signal (WINCH) or nothing ready: look again.
-      zselect -A _cljsh_ready -r $_cljsh_tty $_cljsh_conn 2>/dev/null || continue
-      if (( ${+_cljsh_ready[$_cljsh_tty]} )) && sysread -s 4096 -i $_cljsh_tty _cljsh_keys; then
-        if ! _cljsh_send_frame $_cljsh_conn I "$_cljsh_keys" 2>/dev/null; then
-          _cljsh_lost_contact
+      # Status 1 is a timeout, or an error when it comes back at once. The
+      # terminal at end of file, or errors over and over, would only spin:
+      # give up then.
+      _cljsh_waited=$EPOCHREALTIME
+      if ! zselect -t 50 -A _cljsh_ready -r $_cljsh_tty $_cljsh_conn 2>/dev/null; then
+        if (( EPOCHREALTIME - _cljsh_waited < 0.25 )); then
+          (( ++_cljsh_failures < 100 )) && continue
+          _cljsh_no_terminal
           return 2
         fi
+        _cljsh_failures=0
+        continue
+      fi
+      if (( ${+_cljsh_ready[$_cljsh_tty]} )); then
+        if sysread -s 4096 -i $_cljsh_tty _cljsh_keys; then
+          if ! _cljsh_send_frame $_cljsh_conn I "$_cljsh_keys" 2>/dev/null; then
+            _cljsh_lost_contact
+            return 2
+          fi
+          _cljsh_failures=0
+        elif (( $? == 5 || ++_cljsh_failures >= 100 )); then
+          _cljsh_no_terminal
+          return 2
+        fi
+      else
+        _cljsh_failures=0
       fi
       (( ${+_cljsh_ready[$_cljsh_conn]} )) || continue
     fi
@@ -328,8 +359,7 @@ _cljsh_paren() {
 # directory and environment the visit left. Keeps $? for them and the prompt.
 _cljsh_precmd() {
   local -i _cljsh_status=$?
-  [[ $precmd_functions[1] == _cljsh_precmd ]] ||
-    precmd_functions=(_cljsh_precmd ${precmd_functions:#_cljsh_precmd})
+  _cljsh_put_hook_first
   if (( ${_cljsh_pending:-0} )); then
     _cljsh_pending=0
     _cljsh_visit
@@ -337,20 +367,33 @@ _cljsh_precmd() {
   return _cljsh_status
 }
 
+# Whatever the user's options (ksh_arrays, say).
+_cljsh_put_hook_first() {
+  emulate -L zsh
+  [[ $precmd_functions[1] == _cljsh_precmd ]] ||
+    precmd_functions=(_cljsh_precmd ${precmd_functions:#_cljsh_precmd})
+}
+
 # One line of Clojure on this terminal: relay keys and output in raw mode until
 # the server says it is done, then put the terminal back as it was.
 _cljsh_visit() {
   local -A _cljsh_user_options
-  _cljsh_user_options=("${(@kv)options}")
+  _cljsh_user_options=("${(@kv)options[@]}")
   emulate -L zsh
   setopt localoptions no_multibyte
   local _cljsh_tty _cljsh_saved _cljsh_conn
-  { exec {_cljsh_tty}<>/dev/tty } 2>/dev/null || return 1
+  if ! { exec {_cljsh_tty}<>/dev/tty } 2>/dev/null; then
+    _cljsh_no_terminal
+    return 1
+  fi
   # A handler, not ignore, which commands would inherit: Ctrl-C while a shell
   # request runs ends that command (see _cljsh_handle_request), never the visit.
   trap ':' INT
   {
-    _cljsh_saved=$(stty -g <&$_cljsh_tty 2>/dev/null) || return 1
+    if ! _cljsh_saved=$(stty -g <&$_cljsh_tty 2>/dev/null); then
+      _cljsh_no_terminal
+      return 1
+    fi
     # Raw before any wait for the process, so keys typed meanwhile queue up
     # unechoed for the editor.
     stty raw -echo <&$_cljsh_tty 2>/dev/null
@@ -379,7 +422,7 @@ _cljsh_visit() {
 # process. Results go to stdout, errors to stderr; status 1 on an exception.
 cljsh-eval() {
   local -A _cljsh_user_options
-  _cljsh_user_options=("${(@kv)options}")
+  _cljsh_user_options=("${(@kv)options[@]}")
   emulate -L zsh
   setopt localoptions no_multibyte
   local _cljsh_code=${(j: :)@} _cljsh_conn
@@ -403,7 +446,7 @@ cljsh-eval() {
 }
 
 add-zsh-hook zshexit _cljsh_zshexit
-precmd_functions=(_cljsh_precmd ${precmd_functions:#_cljsh_precmd})
+_cljsh_put_hook_first
 zle -N cljsh-paren _cljsh_paren
 bindkey -M emacs '(' cljsh-paren
 bindkey -M viins '(' cljsh-paren

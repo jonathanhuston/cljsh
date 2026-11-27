@@ -315,6 +315,15 @@ class ZshSession:
         return self._wait(lambda: (self._seen_since_send or not self._sent) and self._at_prompt(),
                           "the prompt", timeout)
 
+    def wait_for_editor(self, timeout=15):
+        """Wait until output has arrived since the last send and the last non-blank
+        line is a new Clojure editor line ending in "=> (" (an older editor line
+        higher up the screen does not count)."""
+        def ready():
+            lines = [ln for ln in self.screen.lines() if ln.strip()]
+            return self._seen_since_send and bool(lines) and lines[-1].endswith("=> (")
+        return self._wait(ready, "a new editor line", timeout)
+
     def lines_between(self, a, b):
         """Rendered lines strictly between the last line containing a and the next one containing b."""
         lines = self.screen.lines()
@@ -384,7 +393,7 @@ class ZshSession:
 def form(z, text, expect, timeout=15):
     """Type ( at the prompt, wait for the editor, type text and Enter, wait for expect."""
     z.send("(")
-    z.wait_for("=> (", timeout=timeout)
+    z.wait_for_editor(timeout=timeout)
     z.send(text + "\r")
     return z.wait_for(expect, timeout=timeout)
 

@@ -63,9 +63,9 @@ class EvalTests(unittest.TestCase):
 
     def test_no_job_noise_and_private_runtime_dir(self):
         z = self.z
-        z.send("jobs; echo jobs-done\r"); z.wait_for("jobs-done")
+        z.send("jobs; echo jobs-done\r"); z.wait_for_match(r"(?m)^jobs-done$")
         self.assertNotIn("[1]", z.text())
-        z.send("stat -f %Lp ${_cljsh_sock:h}\r"); z.wait_for("700")
+        z.send("stat -f %Lp ${_cljsh_sock:h}\r"); z.wait_for_match(r"(?m)^700$")
 
 
 class LifecycleTests(unittest.TestCase):

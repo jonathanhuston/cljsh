@@ -24,7 +24,8 @@ class VisitTests:
     def setUpClass(cls):
         cls.z = ZshSession(cls.mode)
         try:
-            form(cls.z, "+ 0 0)", "0", timeout=FIRST_USE)
+            form(cls.z, "+ 0 0)", "=> ", timeout=FIRST_USE)
+            cls.z.wait_for_match(r"(?m)^0$")
             cls.z.wait_for_prompt()
         except BaseException:
             cls.z.close()
@@ -39,19 +40,25 @@ class VisitTests:
 
     def test_results_stay_on_screen(self):
         z = self.z
-        form(z, "* 1000 1001)", "1001000"); z.wait_for_prompt()
-        form(z, 'println "said-hello")', "said-hello"); z.wait_for_prompt()
-        form(z, "/ 1 0)", "Divide by zero"); z.wait_for_prompt()
-        z.send("echo zsh-still-works\r"); z.wait_for("zsh-still-works")
-        for s in ["1001000", "said-hello", "nil", "Divide by zero"]:
-            self.assertIn(s, z.text())
+        # Each result on a line of its own, which the typed line cannot match.
+        results = [r"(?m)^1001000$", r"(?m)^said-hello$", r"(?m)^nil$", r"(?m)^Divide by zero$"]
+        form(z, "* 1000 1001)", "=> "); z.wait_for_match(results[0]); z.wait_for_prompt()
+        form(z, 'println "said-hello")', "=> "); z.wait_for_match(results[1]); z.wait_for_prompt()
+        form(z, "/ 1 0)", "=> "); z.wait_for_match(results[3]); z.wait_for_prompt()
+        z.send("echo zsh-still-works\r"); z.wait_for_match(r"(?m)^zsh-still-works$"); z.wait_for_prompt()
+        # Still there once later prompts have been drawn.
+        for r in results:
+            self.assertRegex(z.text(), r)
 
     def test_paren_elsewhere_is_ordinary(self):
         z = self.z
-        z.send("echo 'x(y'\r"); z.wait_for("x(y")
-        z.send(" (echo in-subshell)\r"); z.wait_for("in-subshell")
-        z.send("echo \\\r"); z.send("(\x15\x03")          # "(" at a continuation prompt
-        z.send("echo done-typing\r"); z.wait_for("done-typing")
+        z.send("echo 'x(y'\r"); z.wait_for_match(r"(?m)^x\(y$")
+        z.send(" (echo in-subshell)\r"); z.wait_for_match(r"(?m)^in-subshell$")
+        # "(" at a continuation prompt is an ordinary character.
+        z.send("echo \\\r"); z.wait_for_match(r"(?m)^> $|^>$")
+        z.send("("); z.wait_for_match(r"(?m)^> ?\($")
+        z.send("\x15\x03"); z.wait_for_prompt()
+        z.send("echo done-typing\r"); z.wait_for_match(r"(?m)^done-typing$")
         self.assertNotIn("=> (", z.text())
 
     def test_pasted_form_stays_zsh(self):
@@ -62,14 +69,14 @@ class VisitTests:
     def test_leaving(self):
         z = self.z
         for keys in ["\x03", "\x04", "\x7f"]:
-            z.send("("); z.wait_for("=> ("); z.send(keys); z.wait_for_prompt()
+            z.send("("); z.wait_for_editor(); z.send(keys); z.wait_for_prompt()
             lines = [ln for ln in z.screen.lines() if ln.strip()]
             # The editor's line is left alone, and the prompt starts on a line of its own.
             prompt_lines = ["TOPLINE", z.prompt] if self.mode == "bare2" else [z.prompt]
             self.assertEqual(prompt_lines, lines[-len(prompt_lines):])
             self.assertRegex(lines[-len(prompt_lines) - 1], r"^user=> \((\^C)?$")
             z.clear()
-        z.send("echo back\r"); z.wait_for("back")
+        z.send("echo back\r"); z.wait_for_match(r"(?m)^back$")
 
     def test_cd_shows_in_next_prompt(self):
         z = self.z
@@ -84,31 +91,39 @@ class VisitTests:
     def test_shell_context(self):
         z = self.z
         z.send("alias hello-alias='echo from-alias'\r")
-        form(z, "sh hello-alias)", "from-alias"); z.wait_for_prompt()
+        form(z, "sh hello-alias)", "=> "); z.wait_for_match(r"(?m)^from-alias$"); z.wait_for_prompt()
         form(z, 'setenv "CLJSH_E2E" "yes")', "=> "); z.wait_for_match(r'(?m)^"yes"$'); z.wait_for_prompt()
-        z.send("echo var=$CLJSH_E2E\r"); z.wait_for("var=yes")
-        z.send("export FROM_ZSH=é-value\r"); form(z, 'getenv "FROM_ZSH")', '"é-value"'); z.wait_for_prompt()
-        z.send("("); z.wait_for("=> ("); z.send('sh "echo ready; read line; echo got:$line")\r')
+        z.send("echo var=$CLJSH_E2E\r"); z.wait_for_match(r"(?m)^var=yes$")
+        z.send("export FROM_ZSH=é-value\r")
+        form(z, 'getenv "FROM_ZSH")', "=> "); z.wait_for_match(r'(?m)^"é-value"$'); z.wait_for_prompt()
+        z.send("("); z.wait_for_editor(); z.send('sh "echo ready; read line; echo got:$line")\r')
         # Typed once the command runs: keys typed before then go to Clojure.
-        z.wait_for_match(r"(?m)^ready$"); z.send("abc\r"); z.wait_for("got:abc"); z.wait_for_prompt()
+        z.wait_for_match(r"(?m)^ready$"); z.send("abc\r"); z.wait_for_match(r"(?m)^got:abc$"); z.wait_for_prompt()
         self.assertRegex(z.text(), r"(?m)^abc$")      # echoed by a cooked terminal
+
+    def test_capture_request_reads_the_terminal(self):
+        z = self.z
+        z.send("("); z.wait_for_editor()
+        z.send('sh-str "echo ready >/dev/tty; read line; echo got:$line")\r')
+        z.wait_for_match(r"(?m)^ready$"); z.send("xyz\r")
+        z.wait_for_match(r'(?m)^"got:xyz"$'); z.wait_for_prompt()
 
     def test_context_carries_every_exported_variable(self):
         z = self.z
         z.send("export CLJSH_NL=$'one\\ntwo ✓'\r")
-        form(z, 'getenv "CLJSH_NL")', '"one\\ntwo ✓"'); z.wait_for_prompt()
+        form(z, 'getenv "CLJSH_NL")', "=> "); z.wait_for_match(r'(?m)^"one\\ntwo ✓"$'); z.wait_for_prompt()
 
     def test_multibyte_and_spaces(self):
         z = self.z
         form(z, 'str "héllo ✓")', "=> "); z.wait_for_match(r'(?m)^"héllo ✓"$'); z.wait_for_prompt()
         z.send("mkdir -p $TMPDIR/sp\\ ace && cd $TMPDIR/sp\\ ace && echo inside > f.txt\r")
-        form(z, 'slurp "f.txt")', '"inside\\n"')
+        form(z, 'slurp "f.txt")', "=> "); z.wait_for_match(r'(?m)^"inside\\n"$'); z.wait_for_prompt()
 
     def test_exit_status_and_terminal_untouched(self):
         z = self.z
         try:
             z.send("PS1='[%?] ZSH> '\r"); z.send("false\r"); z.wait_for("[1] ZSH>")
-            form(z, "+ 1 1)", "2"); z.wait_for_prompt()
+            form(z, "+ 1 1)", "=> "); z.wait_for_match(r"(?m)^2$"); z.wait_for_prompt()
             self.assertEqual("[1] ZSH>", [ln for ln in z.screen.lines() if ln.strip()][-1])
             z.clear(); z.send("stty -a | head -2\r"); z.wait_for("icanon"); self.assertNotIn("-icanon", z.text())
         finally:
@@ -120,17 +135,33 @@ class VisitTests:
         z.send("e2e_hook() { e2e_saw=$? }; precmd_functions=(e2e_hook $precmd_functions)\r")
         try:
             z.send("false\r"); z.wait_for_prompt()
-            form(z, "+ 3 4)", "7"); z.wait_for_prompt()
+            form(z, "+ 3 4)", "=> "); z.wait_for_match(r"(?m)^7$"); z.wait_for_prompt()
             z.send("print -r -- saw=$e2e_saw first=$precmd_functions[1]\r")
             z.wait_for("saw=1 first=_cljsh_precmd")
         finally:
             z.send("precmd_functions=(${precmd_functions:#e2e_hook})\r"); z.wait_for_prompt()
 
-    def test_prompt_after_output_without_newline(self):
+    def test_other_hooks_survive_ksh_arrays(self):
         z = self.z
-        form(z, 'print "no-newline")', "no-newline"); z.wait_for_prompt()
-        last = [ln for ln in z.screen.lines() if ln.strip()][-1]
-        self.assertEqual(z.prompt, last.strip())
+        z.send("e2e_k() { (( e2e_k_runs++ )) }; precmd_functions+=(e2e_k); setopt ksh_arrays\r")
+        try:
+            z.send("print -r -- before=$e2e_k_runs\r")
+            before = int(z.wait_for_match(r"(?m)^before=(\d+)$").group(1)); z.wait_for_prompt()
+            form(z, "+ 5 6)", "=> "); z.wait_for_match(r"(?m)^11$"); z.wait_for_prompt()
+            z.send("print -r -- after=$e2e_k_runs\r")
+            # Once after the print command, once after the visit.
+            z.wait_for_match(rf"(?m)^after={before + 2}$")
+        finally:
+            z.send("setopt no_ksh_arrays; precmd_functions=(${precmd_functions:#e2e_k})\r"); z.wait_for_prompt()
+
+    def test_prompt_after_output_without_newline(self):
+        # The server ends what it shows with a newline (the value is printed
+        # after the output), so this checks the prompt starts on a line of its own.
+        z = self.z
+        form(z, 'print "no-newline-xyz")', "=> "); z.wait_for_match(r"(?m)^no-newline-xyznil$"); z.wait_for_prompt()
+        lines = [ln for ln in z.screen.lines() if ln.strip()]
+        prompt_lines = ["TOPLINE", z.prompt] if self.mode == "bare2" else [z.prompt]
+        self.assertEqual(["no-newline-xyznil"] + prompt_lines, lines[-len(prompt_lines) - 1:])
 
     def test_ctrl_c_ends_the_shell_command_not_the_visit(self):
         z = self.z
@@ -146,7 +177,7 @@ class VisitTests:
         z = ZshSession(self.mode)
         try:
             z.send("(+ 40 2)\r"); z.wait_for("cljsh: starting Clojure…", timeout=5)
-            z.wait_for("42", timeout=FIRST_USE); z.wait_for_prompt()
+            z.wait_for_match(r"(?m)^42$", timeout=FIRST_USE); z.wait_for_prompt()
             self.assertNotIn("starting Clojure", z.text())
             # The keys typed early were not echoed: the line shows once, in the editor.
             self.assertEqual(1, z.text().count("+ 40 2"))
@@ -156,9 +187,17 @@ class VisitTests:
     def test_resize_while_editing(self):
         z = self.z
         try:
-            z.send("("); z.wait_for("=> ("); z.send("+ 2"); z.resize(40, 120); z.send(" 2)\r"); z.wait_for("4")
-            z.wait_for_prompt()
-            z.send("echo size=$LINES,$COLUMNS\r"); z.wait_for("size=40,120")
+            z.send("("); z.wait_for_editor(); z.send("+ 2"); z.resize(40, 120); z.send(" 2)\r")
+            z.wait_for_match(r"(?m)^4$"); z.wait_for_prompt()
+            z.send("echo size=$LINES,$COLUMNS\r"); z.wait_for_match(r"(?m)^size=40,120$")
+            # The editor learns of a resize while it is open: a 114-column line,
+            # wider than the old width (100) but not the new one (120), is drawn
+            # on one row. Without the W frame its redraw is garbled.
+            z.resize(30, 100); z.clear()
+            z.send("("); z.wait_for_editor(); z.resize(40, 120)
+            z.send('str "' + "a" * 95 + '" "b")')
+            z.wait_for_match(r'(?m)^user=> \(str "a{95}" "b"\)$')
+            z.send("\r"); z.wait_for_match(r'(?m)^"a{95}b"$'); z.wait_for_prompt()
         finally:
             z.resize(30, 100)
 
