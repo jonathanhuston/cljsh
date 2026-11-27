@@ -65,10 +65,13 @@
     (let [r (tc/run-visit sock [["read-line)" nil] [enter #"read-line\)\n"] [ctrl-c #"Interrupted\."]] {})]
       (is (re-find #"Interrupted\." (:text r)))
       (is (not (re-find #"InterruptedIOException" (:text r)))))
-    ;; Ctrl-C twice: one report, and the visit still ends with D
-    (dotimes [_ 3]
-      (let [r (tc/run-visit sock [["Thread/sleep 60000)" nil] [enter #"sleep 60000\)\n"] [{:sleep 300} nil]
-                                  [ctrl-c nil] [{:sleep 100} nil] [ctrl-c #"Interrupted\."]] {})]
+    ;; Ctrl-C twice during one evaluation, as two frames and as one: one
+    ;; report, the visit still ends with D, and the next visit works
+    (doseq [taps [[[ctrl-c nil] [ctrl-c #"Interrupted\."]]
+                  [[(str ctrl-c ctrl-c) #"Interrupted\."]]]]
+      (let [r (tc/run-visit sock (into [["Thread/sleep 60000)" nil] [enter #"sleep 60000\)\n"] [{:sleep 300} nil]]
+                                       taps) {})]
+        (is (= 1 (:status r)))              ; an interrupted evaluation
         (is (= 1 (count (re-seq #"Interrupted\." (:text r)))) (:text r))))
     (is (re-find #"(?m)^3$" (:text (tc/run-visit sock [["+ 1 2)" nil] [enter nil]] {}))))))
 

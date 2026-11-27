@@ -276,6 +276,11 @@ class ZshSession:
             if time.monotonic() >= end:
                 return None
 
+    def pump(self, secs):
+        """Read and render what zsh writes for secs seconds, as a terminal keeps
+        doing while nobody types."""
+        self._pump(secs)
+
     def send(self, text):
         os.write(self.fd, text.encode())
         self._sent = True

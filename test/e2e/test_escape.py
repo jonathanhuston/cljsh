@@ -15,8 +15,8 @@ from ptyscreen import ZshSession, alive, form, form_slow, leftover_servers, wait
 KILLED = ("cljsh: Clojure process killed (it did not respond to Ctrl-C). "
           "Definitions in this tab are lost; the next ( starts a fresh one.")
 LOST = "cljsh: lost contact with the Clojure process. The next ( starts a fresh one."
-# The editor echoes the Ctrl-C.
-INTERRUPTED = r"(?m)^(\^C)?Interrupted\.$"
+# The editor echoes each Ctrl-C.
+INTERRUPTED = r"(?m)^(\^C)*Interrupted\.$"
 # The cooked terminal's flag, not "-icanon".
 COOKED = r"(?<![-\w])icanon\b"
 
@@ -103,30 +103,46 @@ class EscapeTests(unittest.TestCase):
         self.assertNotEqual(before, pid(z))
 
     def test_double_tap(self):
-        # Two quick Ctrl-Cs: one report, and the process stays. The screen is
-        # read in the gap, as a terminal would: a Ctrl-C that reaches the zsh
-        # prompt flushes the tty's output queue, so output a harness has not
-        # read yet would be lost.
+        # Two Ctrl-Cs at once, during one evaluation: one report, and the
+        # process stays.
         z = self.z
         before = pid(z)
         start(z, "Thread/sleep 60000)")
-        z.send("\x03"); z._pump(0.1); z.send("\x03")
-        z.wait_for_match(INTERRUPTED); z._pump(0.5); z.wait_for_prompt()
+        z.send("\x03"); z.send("\x03")
+        z.wait_for_match(INTERRUPTED); z.pump(0.5); z.wait_for_prompt()
         self.assertEqual(1, len(re.findall(INTERRUPTED, z.text())))
         self.assertNotIn("did not respond", z.text()); self.assertEqual(before, pid(z))
         form(z, "+ 8 8)", "=> "); z.wait_for_match(r"(?m)^16$"); z.wait_for_prompt()
 
     def test_the_second_counts_from_the_first(self):
         # A Ctrl-C under a second after the first is passed on; one a second or
-        # more after the first kills.
+        # more after the first kills, though under a second after the one before.
         z = self.z
         before = pid(z)
         start(z, "loop [] (recur))")
-        z.send("\x03"); first = time.monotonic(); time.sleep(0.3); z.send("\x03")
-        time.sleep(0.4); self.assertNotIn("did not respond", z.text()); self.assertTrue(alive(before))
+        z.send("\x03"); first = time.monotonic()
+        time.sleep(0.7); z.send("\x03")
+        z.pump(0.25); self.assertNotIn("did not respond", z.text()); self.assertTrue(alive(before))
         time.sleep(max(0.0, first + 1.3 - time.monotonic())); z.send("\x03")
         z.wait_for_match(line(KILLED)); z.wait_for_prompt()
         wait_until(lambda: not alive(before), 5)
+
+    def test_mashed_ctrl_c_counts(self):
+        # Ctrl-Cs read together are one Ctrl-C, for the kill too.
+        z = self.z
+        before = pid(z)
+        start(z, "loop [] (recur))")
+        z.send("\x03\x03"); time.sleep(1.3); z.send("\x03\x03\x03")
+        z.wait_for_match(line(KILLED)); z.wait_for_prompt()
+        wait_until(lambda: not alive(before), 5)
+
+    def test_escape_heavy_output(self):
+        # Thousands of escape sequences in one go are relayed promptly.
+        z = self.z
+        started = time.monotonic()
+        form(z, 'print (apply str (repeat 5000 "\\u001b[K")) "x")', "=> ")
+        z.wait_for_match(r"(?m)^ ?xnil$", timeout=5); z.wait_for_prompt(timeout=5)
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_process_killed_from_outside(self):
         z = self.z
@@ -180,10 +196,12 @@ class StartTests(unittest.TestCase):
         z = ZshSession("bare1")
         try:
             z.send("("); z.wait_for("cljsh: starting Clojure…", timeout=5)
+            # Well under the time the process takes to start (1.3 s or more).
             sent = time.monotonic(); z.send("\x03")
-            z.wait_for_prompt(timeout=2.5)
-            self.assertLess(time.monotonic() - sent, 2.5)
+            z.wait_for_prompt(timeout=0.7)
+            self.assertLess(time.monotonic() - sent, 0.7)
             self.assertNotIn("starting Clojure", z.text())
+            self.assertNotIn("=> (", z.text())     # the editor was never drawn
             starting = pid(z)
             self.assertTrue(alive(starting))       # left alone to finish starting
             z.send("echo zsh-''works\r"); z.wait_for_match(r"(?m)^zsh-works$"); z.wait_for_prompt()

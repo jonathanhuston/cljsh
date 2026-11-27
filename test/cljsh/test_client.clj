@@ -145,7 +145,12 @@
             (:sleep input) (Thread/sleep (long (:sleep input)))
             (map? input) (let [[r c] (:resize input)] (protocol/write-frame! out "W" [r c] nil))
             :else (protocol/write-frame! out "I" [] (.getBytes ^String input "UTF-8")))
-          (catch IOException _ nil))      ; the visit may already have ended
+          ;; The visit may have ended, but then its D must have come: a test
+          ;; must not send keys into a closed visit unknowingly.
+          (catch IOException e
+            (when (= ::none (deref done 2000 ::none))
+              (throw (ex-info "Could not send to the visit, and it has not ended"
+                              {:input input :text (text)} e)))))
         (when wait (wait-for wait)))
       (let [status (deref done 10000 ::timeout)]
         (.join reader 1000)

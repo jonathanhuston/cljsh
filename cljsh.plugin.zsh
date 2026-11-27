@@ -145,6 +145,14 @@ _cljsh_ensure_server() {
   return $ok
 }
 
+# Kill the process, which ignored Ctrl-C, and forget it.
+_cljsh_kill_server() {
+  _cljsh_is_server $_cljsh_pid && kill -KILL $_cljsh_pid 2>/dev/null
+  rm -f -- $_cljsh_sock $_cljsh_pidfile
+  _cljsh_pid=
+  _cljsh_killed
+}
+
 _cljsh_stop_server() {
   emulate -L zsh
   _cljsh_paths
@@ -186,8 +194,12 @@ _cljsh_copy_bytes() {
       syswrite -c n -o $to -- "${chunk:$off}" || break
     done
     # An editor ends a line with escapes that only set modes; a chunk of
-    # nothing else leaves the cursor where it was.
-    text=${chunk%%($esc(\[[0-?]#[\ -/]#[@-~]|[=>]))##}
+    # nothing else leaves the cursor where it was. Only the end of the chunk
+    # is looked at: the pattern is slow on long runs of escapes.
+    text=${chunk[-256,-1]}
+    text=${text%%($esc(\[[0-?]#[\ -/]#[@-~]|[=>]))##}
+    # That end may start inside an escape sequence; what is left of one is not text.
+    (( ${#chunk} > 256 )) && [[ $text == (\[|)[0-?]#[\ -/]#[@-~] ]] && text=
     [[ -n $text ]] || continue
     [[ $text == *$'\n' ]] && _cljsh_midline=0 || _cljsh_midline=1
   done
@@ -290,13 +302,22 @@ _cljsh_converse() {
   setopt localoptions no_multibyte
   local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to _cljsh_midline=0 _cljsh_keys
   local -i _cljsh_failures=0
-  local -F _cljsh_waited _cljsh_size_due=0 _cljsh_first_ctrl_c=0
+  local -F _cljsh_waited _cljsh_size_due=0 _cljsh_first_ctrl_c=0 _cljsh_kill_at=0
   # The size the V frame gave.
   local _cljsh_size="$LINES $COLUMNS" _cljsh_new_size
   local -a _cljsh_fields
   local -A _cljsh_ready
   while true; do
-    if [[ $_cljsh_cmode == visit ]]; then
+    if [[ $_cljsh_cmode == visit ]] && (( _cljsh_kill_at )); then
+      # A kill is due, but what the process has already sent is read first,
+      # for a moment, so one that has just answered the first Ctrl-C ends the
+      # visit itself (with D); one that keeps writing is killed all the same.
+      if (( EPOCHREALTIME - _cljsh_kill_at >= 0.25 )) ||
+         ! zselect -t 0 -r $_cljsh_conn 2>/dev/null; then
+        _cljsh_kill_server
+        return 2
+      fi
+    elif [[ $_cljsh_cmode == visit ]]; then
       # zsh runs no WINCH trap (and does not update $COLUMNS) while a builtin
       # such as zselect waits, so the size is polled, twice a second at most.
       if (( EPOCHREALTIME >= _cljsh_size_due )); then
@@ -324,15 +345,14 @@ _cljsh_converse() {
         if sysread -s 4096 -i $_cljsh_tty _cljsh_keys; then
           # One visit has one evaluation, and Ctrl-C while editing ends the
           # visit, so a Ctrl-C a second or more after the first means the
-          # evaluation ignored the first: kill the process.
-          if [[ $_cljsh_keys == $'\x03' ]]; then
+          # evaluation ignored the first: kill the process. A chunk of only
+          # Ctrl-Cs (keys mashed while the relay was busy) is one Ctrl-C.
+          if [[ -n $_cljsh_keys && -z ${_cljsh_keys//$'\x03'} ]]; then
             if (( _cljsh_first_ctrl_c == 0 )); then
               _cljsh_first_ctrl_c=$EPOCHREALTIME
             elif (( EPOCHREALTIME - _cljsh_first_ctrl_c >= 1.0 )); then
-              _cljsh_is_server $_cljsh_pid && kill -KILL $_cljsh_pid 2>/dev/null
-              rm -f -- $_cljsh_sock
-              _cljsh_killed
-              return 2
+              _cljsh_kill_at=$EPOCHREALTIME
+              continue
             fi
           fi
           if ! _cljsh_send_frame $_cljsh_conn I "$_cljsh_keys" 2>/dev/null; then
