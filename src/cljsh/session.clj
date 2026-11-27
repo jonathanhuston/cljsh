@@ -1,0 +1,80 @@
+(ns cljsh.session
+  "A persistent REPL-like evaluator: one per server, called once per submitted line."
+  (:require [clojure.main :as main]
+            [clojure.spec.alpha :as spec])
+  (:import (clojure.lang LineNumberingPushbackReader Var)
+           (java.io StringReader)))
+
+(def ^:private persisted-vars
+  "The vars clojure.main/with-bindings establishes (see its source in
+  Clojure 1.12.6), plus *e (which it also binds)."
+  [#'*ns* #'*warn-on-reflection* #'*math-context* #'*print-meta*
+   #'*print-length* #'*print-level* #'*print-namespace-maps*
+   #'*data-readers* #'*default-data-reader-fn* #'*compile-path*
+   #'*command-line-args* #'*unchecked-math* #'*assert*
+   #'spec/*explain-out* #'*1 #'*2 #'*3 #'*e])
+
+(defn create []
+  (let [user (create-ns 'user)]
+    (binding [*ns* user]
+      (apply require main/repl-requires))
+    {:bindings
+     (atom (merge (zipmap persisted-vars (map var-get persisted-vars))
+                  {#'*ns* user
+                   #'*print-namespace-maps* true
+                   #'*compile-path* (System/getProperty "clojure.compile.path" "classes")
+                   #'*1 nil #'*2 nil #'*3 nil #'*e nil}))
+     :lock (Object.)}))
+
+(defn current-ns [session]
+  (get @(:bindings session) #'*ns*))
+
+(defn- chain [^Throwable e]
+  (take-while some? (iterate #(.getCause ^Throwable %) e)))
+
+(defn- interrupted? [^Throwable e]
+  (or (Thread/interrupted)
+      (some #(or (instance? InterruptedException %)
+                 (:cljsh/interrupted (ex-data %)))
+            (chain e))))
+
+(defn- say [w s]
+  (binding [*out* w] (print s) (flush)))
+
+(defn- run-forms [code print-value]
+  (let [rdr (LineNumberingPushbackReader. (StringReader. code))
+        eof (Object.)
+        opts {:read-cond :allow :eof eof}]
+    (loop []
+      (let [form (try (read opts rdr)
+                      (catch Throwable e
+                        (throw (ex-info nil {:clojure.error/phase :read-source} e))))]
+        (when-not (identical? form eof)
+          (let [v (eval form)]
+            (print-value v)
+            (set! *3 *2) (set! *2 *1) (set! *1 v))
+          (recur))))))
+
+(defn eval-string!
+  [session code {:keys [out err print-value persist?]}]
+  (locking (:lock session)
+    (let [status (atom :ok)]
+      (Var/pushThreadBindings
+       (assoc @(:bindings session) #'*out* out #'*err* err #'*repl* true))
+      (try
+        (try
+          (run-forms code print-value)
+          (catch Throwable e
+            (if (interrupted? e)
+              (do (Thread/interrupted)
+                  (say err "Interrupted.\n")
+                  (reset! status :interrupted))
+              (let [triage (-> e Throwable->map main/ex-triage)]
+                (set! *e e)
+                (say err (main/ex-str triage))
+                (reset! status :error)))))
+        (when persist?
+          (reset! (:bindings session) (zipmap persisted-vars (map var-get persisted-vars))))
+        (finally (Var/popThreadBindings)))
+      (Thread/interrupted)
+      @status)))
