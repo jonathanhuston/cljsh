@@ -1,0 +1,7 @@
+closh-master/
+rebel-readline-master/
+.cpcache/
+.DS_Store
+.rebel_readline_history
+*.sock
+__pycache__/

@@ -1,0 +1,4 @@
+;; THROWAWAY SPIKE: rebel-readline over a Unix socket. Not the real project.
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+        com.bhauman/rebel-readline {:mvn/version "0.1.11"}}}

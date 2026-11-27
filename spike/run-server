@@ -1,0 +1,5 @@
+#!/bin/zsh
+# THROWAWAY SPIKE: start the background Clojure process by hand.
+path=($path /opt/homebrew/bin /opt/homebrew/opt/openjdk/bin /usr/local/bin)
+cd "${0:A:h}" || exit 1
+exec clojure -Srepro -J--enable-native-access=ALL-UNNAMED -M -m spike.server "${0:A:h}/cljsh.sock"

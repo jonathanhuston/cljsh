@@ -1,0 +1,18 @@
+(require 'rebel-readline.clojure.main 'rebel-readline.clojure.line-reader 'rebel-readline.clojure.service.local)
+(import '[java.lang.foreign Linker FunctionDescriptor ValueLayout Arena MemoryLayout Linker$Option])
+(def target (first *command-line-args*))
+(let [linker (Linker/nativeLinker)
+      sym (.orElseThrow (.find (.defaultLookup linker) "chdir"))
+      fd (FunctionDescriptor/of ValueLayout/JAVA_INT (into-array MemoryLayout [ValueLayout/ADDRESS]))
+      chdir (.downcallHandle linker sym fd (make-array Linker$Option 0))]
+  (println "before: slurp relative ->" (try (slurp "f.txt") (catch Exception e (str "FAILS: " (.getSimpleName (class e))))))
+  (with-open [arena (Arena/ofConfined)]
+    (println "chdir returned" (.invokeWithArguments chdir (java.util.ArrayList. [(.allocateFrom arena target)]))))
+  (println "after: slurp relative ->" (pr-str (slurp "f.txt")))
+  (println "after: File.getAbsolutePath ->" (.getAbsolutePath (java.io.File. "f.txt")))
+  (println "after: Path.toAbsolutePath ->" (str (.toAbsolutePath (java.nio.file.Path/of "f.txt" (make-array String 0)))))
+  (println "after: user.dir ->" (System/getProperty "user.dir"))
+  (println "after: child process pwd ->" (pr-str (:out ((requiring-resolve 'clojure.java.shell/sh) "pwd")))))
+(System/gc)
+(println "RSS MB:" (quot (parse-long (clojure.string/trim (:out (clojure.java.shell/sh "ps" "-o" "rss=" "-p" (str (.pid (java.lang.ProcessHandle/current))))))) 1024))
+(shutdown-agents)
