@@ -18,19 +18,26 @@ typeset -g _cljsh_pid _cljsh_sock
 # Print a line on the terminal (stderr when there is none), never on stdout.
 # Line ends are written as CR LF, so the line also shows right in raw mode.
 _cljsh_tell() {
-  { print -rn -- "${1//$'\n'/$'\r\n'}"$'\r\n' >/dev/tty } 2>/dev/null || print -ru2 -- "$1"
+  local nl=$'\n' crlf=$'\r\n'
+  { print -rn -- "${1//$nl/$crlf}$crlf" >/dev/tty } 2>/dev/null || print -ru2 -- "$1"
 }
 
-# The message starts on a fresh line if output left the cursor mid-line
+# _cljsh_tell, starting on a fresh line if output left the cursor mid-line
 # (_cljsh_midline is set by the frame loop).
+_cljsh_tell_fresh() {
+  if (( ${_cljsh_midline:-0} )); then _cljsh_tell $'\n'"$1"; else _cljsh_tell "$1"; fi
+}
+
 _cljsh_lost_contact() {
-  local msg='cljsh: lost contact with the Clojure process. The next ( starts a fresh one.'
-  (( ${_cljsh_midline:-0} )) && msg=$'\n'$msg
-  _cljsh_tell $msg
+  _cljsh_tell_fresh 'cljsh: lost contact with the Clojure process. The next ( starts a fresh one.'
 }
 
 _cljsh_no_terminal() {
-  print -ru2 -- 'cljsh: cannot use the terminal'
+  _cljsh_tell_fresh 'cljsh: cannot use the terminal'
+}
+
+_cljsh_killed() {
+  _cljsh_tell_fresh 'cljsh: Clojure process killed (it did not respond to Ctrl-C). Definitions in this tab are lost; the next ( starts a fresh one.'
 }
 
 # ---------------------------------------------------------------- the process
@@ -80,8 +87,14 @@ _cljsh_launch() {
 
 # Make sure the process is up and accepting connections, starting it if need
 # be. Returns 1, after saying so, if it does not start.
+#
+# A visit passes its raw terminal's fd: keys typed while waiting are then read
+# and kept, in order, in the caller's _cljsh_early_keys, and a Ctrl-C among them
+# returns 130 at once, leaving the process to finish starting.
 _cljsh_ensure_server() {
   emulate -L zsh
+  local keys_fd=$1 chunk
+  local -A ready
   _cljsh_paths
   # A subshell may have started a process since this shell last saw one.
   if ! _cljsh_alive && [[ -r $_cljsh_pidfile ]]; then
@@ -106,11 +119,23 @@ _cljsh_ensure_server() {
   while (( EPOCHREALTIME < deadline )); do
     if _cljsh_accepts; then ok=0; break; fi
     _cljsh_alive || break
-    zselect -t 10 2>/dev/null
+    if [[ -z $keys_fd ]]; then
+      zselect -t 10 2>/dev/null
+    elif zselect -t 10 -A ready -r $keys_fd 2>/dev/null; then
+      # At end of file or on an error, stop watching the terminal.
+      if ! sysread -s 4096 -i $keys_fd chunk; then
+        keys_fd=
+      elif [[ $chunk == *$'\x03'* ]]; then
+        ok=130
+        break
+      else
+        _cljsh_early_keys+=$chunk
+      fi
+    fi
   done
   (( notice )) && print -rn -u $tty -- $'\r\e[K'
   [[ -n $tty ]] && exec {tty}>&-
-  if (( ok )); then
+  if (( ok == 1 )); then
     _cljsh_alive && kill $_cljsh_pid 2>/dev/null
     _cljsh_tell "cljsh: Clojure did not start (see $_cljsh_log)."
   fi
@@ -144,9 +169,11 @@ _cljsh_send_frame() {
 
 # Copy exactly n bytes from fd `from` to fd `to`. Fails at end of input. A
 # failed write (the reader went away) still consumes the bytes, so the frames
-# stay in step. Sets _cljsh_midline to whether the last byte was not a newline.
+# stay in step. Sets _cljsh_midline to whether the last byte, not counting
+# escape sequences after it, was not a newline.
 _cljsh_copy_bytes() {
-  local from=$1 to=$2 chunk
+  setopt localoptions extended_glob
+  local from=$1 to=$2 chunk text esc=$'\e'
   local -i left=$3 off n
   while (( left > 0 )); do
     sysread -s $(( left < 65536 ? left : 65536 )) -i $from chunk || return 1
@@ -155,7 +182,11 @@ _cljsh_copy_bytes() {
     for (( off = 0; off < ${#chunk}; off += n )); do
       syswrite -c n -o $to -- "${chunk:$off}" || break
     done
-    [[ $chunk == *$'\n' ]] && _cljsh_midline=0 || _cljsh_midline=1
+    # An editor ends a line with escapes that only set modes; a chunk of
+    # nothing else leaves the cursor where it was.
+    text=${chunk%%($esc(\[[0-?]#[\ -/]#[@-~]|[=>]))##}
+    [[ -n $text ]] || continue
+    [[ $text == *$'\n' ]] && _cljsh_midline=0 || _cljsh_midline=1
   done
   return 0
 }
@@ -256,7 +287,7 @@ _cljsh_converse() {
   setopt localoptions no_multibyte
   local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to _cljsh_midline=0 _cljsh_keys
   local -i _cljsh_failures=0
-  local -F _cljsh_waited _cljsh_size_due=0
+  local -F _cljsh_waited _cljsh_size_due=0 _cljsh_first_ctrl_c=0
   # The size the V frame gave.
   local _cljsh_size="$LINES $COLUMNS" _cljsh_new_size
   local -a _cljsh_fields
@@ -288,6 +319,19 @@ _cljsh_converse() {
       fi
       if (( ${+_cljsh_ready[$_cljsh_tty]} )); then
         if sysread -s 4096 -i $_cljsh_tty _cljsh_keys; then
+          # One visit has one evaluation, and Ctrl-C while editing ends the
+          # visit, so a Ctrl-C a second or more after the first means the
+          # evaluation ignored the first: kill the process.
+          if [[ $_cljsh_keys == $'\x03' ]]; then
+            if (( _cljsh_first_ctrl_c == 0 )); then
+              _cljsh_first_ctrl_c=$EPOCHREALTIME
+            elif (( EPOCHREALTIME - _cljsh_first_ctrl_c >= 1.0 )); then
+              _cljsh_is_server $_cljsh_pid && kill -KILL $_cljsh_pid 2>/dev/null
+              rm -f -- $_cljsh_sock
+              _cljsh_killed
+              return 2
+            fi
+          fi
           if ! _cljsh_send_frame $_cljsh_conn I "$_cljsh_keys" 2>/dev/null; then
             _cljsh_lost_contact
             return 2
@@ -381,7 +425,7 @@ _cljsh_visit() {
   _cljsh_user_options=("${(@kv)options[@]}")
   emulate -L zsh
   setopt localoptions no_multibyte
-  local _cljsh_tty _cljsh_saved _cljsh_conn
+  local _cljsh_tty _cljsh_saved _cljsh_conn _cljsh_early_keys=
   if ! { exec {_cljsh_tty}<>/dev/tty } 2>/dev/null; then
     _cljsh_no_terminal
     return 1
@@ -394,17 +438,20 @@ _cljsh_visit() {
       _cljsh_no_terminal
       return 1
     fi
-    # Raw before any wait for the process, so keys typed meanwhile queue up
-    # unechoed for the editor.
+    # Raw before any wait for the process, so keys typed meanwhile are not
+    # echoed; they go to the editor once it is there, and a Ctrl-C among them
+    # ends the visit.
     stty raw -echo <&$_cljsh_tty 2>/dev/null
-    _cljsh_ensure_server || return 1
+    _cljsh_ensure_server $_cljsh_tty || return 1
     if ! zsocket $_cljsh_sock 2>/dev/null; then
       _cljsh_lost_contact
       return 2
     fi
     _cljsh_conn=$REPLY
     _cljsh_context
-    if ! _cljsh_send_frame $_cljsh_conn "V $LINES $COLUMNS" "$REPLY" 2>/dev/null; then
+    if ! _cljsh_send_frame $_cljsh_conn "V $LINES $COLUMNS" "$REPLY" 2>/dev/null ||
+       { [[ -n $_cljsh_early_keys ]] &&
+           ! _cljsh_send_frame $_cljsh_conn I "$_cljsh_early_keys" 2>/dev/null }; then
       _cljsh_lost_contact
       return 2
     fi
