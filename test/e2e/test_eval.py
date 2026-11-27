@@ -1,11 +1,13 @@
 """End to end: cljsh-eval and the Clojure process's lifecycle, in a real zsh."""
 import os
+import shutil
 import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ptyscreen import PLUGIN, ZshSession, alive, leftover_servers, wait_until  # noqa: E402
+from ptyscreen import (PLUGIN, ZshSession, alive, leftover_servers,  # noqa: E402
+                       server_pids, wait_until)
 
 
 def tearDownModule():
@@ -69,14 +71,32 @@ class EvalTests(unittest.TestCase):
 class LifecycleTests(unittest.TestCase):
     def test_notice_then_dies_with_shell(self):
         z = ZshSession("bare1")
+        log = os.path.join(z.dir, f"cljsh-{os.getuid()}", f"{z.pid}.log")
         try:
             z.send("cljsh-eval '(+ 40 2)'\r")
             z.wait_for("cljsh: starting Clojure…", timeout=5); z.wait_for("42", timeout=40)
             self.assertNotIn("starting Clojure", z.text())
             z.send("echo pid=$_cljsh_pid\r"); pid = int(z.wait_for_match(r"pid=(\d+)").group(1))
+            self.assertTrue(os.path.exists(log))
+            z.close(remove_dir=False)
+            self.assertFalse(os.path.exists(log), "the server log outlived the shell")
         finally:
             z.close()
+            shutil.rmtree(z.dir, ignore_errors=True)
         wait_until(lambda: not alive(pid), 8)
+
+    def test_subshell_start_after_lost_process_leaves_one_server(self):
+        z = ZshSession("bare1")
+        try:
+            z.send("cljsh-eval '(+ 1 1)'\r"); z.wait_for_match(r"(?m)^2$", timeout=40)
+            z.send("cljsh-eval '(System/exit 0)'\r"); z.wait_for("lost contact")
+            z.send("echo \"sub-$(cljsh-eval '(+ 2 3)')\"\r"); z.wait_for("sub-5", timeout=40)
+            z.send("cljsh-eval '(+ 3 4)'; echo st=$?\r"); z.wait_for("st=0", timeout=40)
+            self.assertIn("7", z.lines_between("cljsh-eval '(+ 3 4)'", "st=0"))
+            wait_until(lambda: len(server_pids(z.dir)) == 1, 10)
+        finally:
+            z.close()
+        wait_until(lambda: not server_pids(z.dir), 8)
 
     def test_prewarm(self):
         z = ZshSession("bare1", env={"CLJSH_PREWARM": "1"})

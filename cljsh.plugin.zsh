@@ -20,8 +20,12 @@ _cljsh_tell() {
   { print -r -- "$1" >/dev/tty } 2>/dev/null || print -ru2 -- "$1"
 }
 
+# The message starts on a fresh line if output left the cursor mid-line
+# (_cljsh_midline is set by the frame loop).
 _cljsh_lost_contact() {
-  _cljsh_tell 'cljsh: lost contact with the Clojure process. The next ( starts a fresh one.'
+  local msg='cljsh: lost contact with the Clojure process. The next ( starts a fresh one.'
+  (( ${_cljsh_midline:-0} )) && msg=$'\n'$msg
+  _cljsh_tell $msg
 }
 
 # ---------------------------------------------------------------- the process
@@ -74,7 +78,8 @@ _cljsh_launch() {
 _cljsh_ensure_server() {
   emulate -L zsh
   _cljsh_paths
-  if [[ -z $_cljsh_pid && -r $_cljsh_pidfile ]]; then
+  # A subshell may have started a process since this shell last saw one.
+  if ! _cljsh_alive && [[ -r $_cljsh_pidfile ]]; then
     local saved
     read -r saved <$_cljsh_pidfile && _cljsh_pid=$saved
   fi
@@ -110,10 +115,13 @@ _cljsh_ensure_server() {
 _cljsh_stop_server() {
   emulate -L zsh
   _cljsh_paths
-  local pid=$_cljsh_pid
-  [[ -z $pid && -r $_cljsh_pidfile ]] && read -r pid <$_cljsh_pidfile
-  _cljsh_is_server $pid && kill $pid 2>/dev/null
-  rm -f -- $_cljsh_sock $_cljsh_pidfile
+  local pid saved
+  [[ -r $_cljsh_pidfile ]] && read -r saved <$_cljsh_pidfile
+  # This shell's process, and one a subshell started that this shell never saw.
+  for pid in ${(u)=${:-$_cljsh_pid $saved}}; do
+    _cljsh_is_server $pid && kill $pid 2>/dev/null
+  done
+  rm -f -- $_cljsh_sock $_cljsh_pidfile $_cljsh_log
   _cljsh_pid=
 }
 
@@ -129,17 +137,20 @@ _cljsh_send_frame() {
   print -rn -u $1 -- "$2 ${#3}"$'\n'"$3"
 }
 
-# Copy exactly n bytes from fd `from` to fd `to`. Fails at end of input.
+# Copy exactly n bytes from fd `from` to fd `to`. Fails at end of input. A
+# failed write (the reader went away) still consumes the bytes, so the frames
+# stay in step. Sets _cljsh_midline to whether the last byte was not a newline.
 _cljsh_copy_bytes() {
-  local from=$1 to=$2 got
-  local -i left=$3
+  local from=$1 to=$2 chunk
+  local -i left=$3 off n
   while (( left > 0 )); do
-    sysread -c got -s $(( left < 65536 ? left : 65536 )) -i $from -o $to
-    case $? in
-      0|3) ;;                   # 3: the reader went away; keep draining
-      *) return 1 ;;
-    esac
-    (( left -= got ))
+    sysread -s $(( left < 65536 ? left : 65536 )) -i $from chunk || return 1
+    (( left -= ${#chunk} ))
+    # syswrite fails quietly; it writes less than asked only if interrupted.
+    for (( off = 0; off < ${#chunk}; off += n )); do
+      syswrite -c n -o $to -- "${chunk:$off}" || break
+    done
+    [[ $chunk == *$'\n' ]] && _cljsh_midline=0 || _cljsh_midline=1
   done
   return 0
 }
@@ -208,7 +219,7 @@ _cljsh_handle_request() {
       _cljsh_status=$?
       ;;
   esac
-  _cljsh_send_frame $_cljsh_conn "R $_cljsh_id $_cljsh_status" "$_cljsh_out"
+  _cljsh_send_frame $_cljsh_conn "R $_cljsh_id $_cljsh_status" "$_cljsh_out" 2>/dev/null
 }
 
 # The frame loop of one connection, in mode `eval` (output to fds 1 and 2) or
@@ -217,7 +228,7 @@ _cljsh_handle_request() {
 _cljsh_converse() {
   emulate -L zsh
   setopt localoptions no_multibyte
-  local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to
+  local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to _cljsh_midline=0
   local -a _cljsh_fields
   while true; do
     if ! IFS=' ' read -r -u $_cljsh_conn -A _cljsh_fields; then
@@ -278,8 +289,9 @@ cljsh-eval() {
 }
 
 add-zsh-hook zshexit _cljsh_zshexit
-if [[ -z $_cljsh_pid ]]; then
+if (( ! ${+_cljsh_loaded} )); then
   # First load in this shell: a pid file for this shell's pid is a former shell's.
+  typeset -g _cljsh_loaded=1
   _cljsh_paths
   rm -f -- $_cljsh_pidfile
 fi

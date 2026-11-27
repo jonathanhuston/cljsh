@@ -5,6 +5,7 @@ display, scrolling) taken from spike/screen_test.py, including holding back an
 escape sequence that a read cut in two. ZshSession runs zsh in a pty with the
 plugin sourced and cljsh's files isolated in a temp dir. Standard library only.
 """
+import codecs
 import fcntl
 import os
 import pty
@@ -80,6 +81,8 @@ class Screen:
                     self.r += 1
             elif ch == "\b":
                 self.c = max(0, self.c - 1)
+            elif ch == "\t":
+                self.c = min(self.cols - 1, (self.c // 8 + 1) * 8)
             elif ch >= " ":
                 if self.c >= self.cols:
                     self.c = 0
@@ -210,7 +213,15 @@ class ZshSession:
         for k in ("CLJSH_PREWARM", "CLJSH_JVM_OPTS", "CLJSH_START_TIMEOUT"):
             child_env.pop(k, None)
         child_env.update(env or {})
+        runtime = (child_env.get("XDG_RUNTIME_DIR") or child_env.get("TMPDIR") or "/tmp").rstrip("/")
+        sock = f"{runtime}/cljsh-{os.getuid()}/{'9' * 7}.sock"     # the longest pid
+        if len(sock.encode()) >= 104:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            raise AssertionError(f"socket path {sock!r} would be {len(sock.encode())} bytes; "
+                                 "Unix socket paths must be under 104 bytes, so use a shorter temp dir")
         self.screen = Screen(rows, cols)
+        # A UTF-8 character can be split across two reads.
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.prompt = "ZSH>"
         self._sent = False
         self._seen_since_send = False
@@ -261,7 +272,7 @@ class ZshSession:
             if not d:
                 return None
             self._seen_since_send = True
-            self.screen.feed(d.decode("utf-8", "replace"))
+            self.screen.feed(self._decoder.decode(d))
             if time.monotonic() >= end:
                 return None
 
@@ -333,9 +344,10 @@ class ZshSession:
         except ProcessLookupError:
             pass
 
-    def close(self):
+    def close(self, remove_dir=True):
         """Let zsh exit normally (so its zshexit hook runs), then reap it, killing it
-        if it does not go."""
+        if it does not go. With remove_dir=False the temp dir is left for the caller
+        to inspect and remove."""
         if self._closed:
             return
         self._closed = True
@@ -365,7 +377,8 @@ class ZshSession:
             os.close(self.fd)
         except OSError:
             pass
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if remove_dir:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def form(z, text, expect, timeout=15):
