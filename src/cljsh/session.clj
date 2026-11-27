@@ -32,10 +32,15 @@
 (defn- chain [^Throwable e]
   (take-while some? (iterate #(.getCause ^Throwable %) e)))
 
-(defn- interrupted? [^Throwable e]
+(defn- interrupted?
+  "Whether e ended the evaluation because of an interrupt. An
+  InterruptedIOException (blocking I/O such as reading *in* from a visit's
+  terminal) counts only when an interrupt was requested, since a socket read
+  timeout is one too."
+  [^Throwable e interrupt-requested?]
   (or (Thread/interrupted)
       (some #(or (instance? InterruptedException %)
-                 (instance? InterruptedIOException %) ; e.g. reading *in* from a visit's terminal
+                 (and (instance? InterruptedIOException %) (interrupt-requested?))
                  (:cljsh/interrupted (ex-data %)))
             (chain e))))
 
@@ -57,7 +62,10 @@
           (recur))))))
 
 (defn eval-string!
-  [session code {:keys [out err print-value persist?]}]
+  "Evaluate every form in code. interrupt-requested? (optional) is a fn
+  saying whether someone asked to interrupt this evaluation."
+  [session code {:keys [out err print-value persist? interrupt-requested?]
+                 :or {interrupt-requested? (constantly false)}}]
   (locking (:lock session)
     (let [status (atom :ok)]
       (Var/pushThreadBindings
@@ -66,7 +74,7 @@
         (try
           (run-forms code print-value)
           (catch Throwable e
-            (if (interrupted? e)
+            (if (interrupted? e interrupt-requested?)
               (do (Thread/interrupted)
                   (say err "Interrupted.\n")
                   (reset! status :interrupted))

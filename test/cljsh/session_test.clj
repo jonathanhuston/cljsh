@@ -56,3 +56,14 @@
   (let [s (s/create)]
     (run s "(def from-main 5)")
     (is (= [5] (:vals @(future (run s "from-main")))))))
+
+(deftest interrupted-io-counts-only-when-an-interrupt-was-requested
+  (let [s (s/create)
+        code "(throw (java.io.InterruptedIOException. \"blocked read\"))"]
+    (is (= :interrupted (:status (run s code :interrupt-requested? (constantly true)))))
+    (let [r (run s code)]
+      (is (= :error (:status r)))
+      (is (re-find #"blocked read" (:err r))))
+    (let [r (run s "(throw (java.net.SocketTimeoutException. \"Read timed out\"))")]
+      (is (= :error (:status r)))
+      (is (re-find #"Read timed out" (:err r))))))

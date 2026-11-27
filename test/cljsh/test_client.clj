@@ -101,10 +101,12 @@
   "Send a V frame and play zsh until D. Waits for the => ( prompt, then for
   each [input wait] step sends input (a string as an I frame, or
   {:resize [rows cols]} as a W frame) and, if wait is a regex, waits for it
-  in the output. Returns {:text output-without-ANSI :status n}."
-  [sock steps {:keys [rows cols cwd env on-request]
+  in the output. With :wait-for-prompt? false the steps start at once, as
+  keys typed before the editor is drawn. Returns
+  {:text output-without-ANSI :status n}."
+  [sock steps {:keys [rows cols cwd env on-request wait-for-prompt?]
                :or {rows 24 cols 80 cwd (System/getProperty "user.dir") env {}
-                    on-request (fn [_ _] {})}}]
+                    on-request (fn [_ _] {}) wait-for-prompt? true}}]
   (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
     (.connect ch (UnixDomainSocketAddress/of ^String sock))
     (let [in (BufferedInputStream. (server/channel-input-stream ch))
@@ -136,7 +138,7 @@
                           (catch Exception e
                             (throw (ex-info "Timed out waiting for output" {:wait re :text (text)} e)))))]
       (protocol/write-frame! out "V" [rows cols] (protocol/encode-context cwd env))
-      (wait-for #"=> \(")
+      (when wait-for-prompt? (wait-for #"=> \("))
       (doseq [[input wait] steps]
         (try
           (if (map? input)

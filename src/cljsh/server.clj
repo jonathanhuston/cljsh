@@ -151,12 +151,15 @@
     (.start)))
 
 (defn- interrupt-guard
-  "{:interrupt! :disarm!} for the current thread: interrupt! interrupts it
-  until disarm! is called; disarm! also clears a pending interrupt."
+  "{:interrupt! :fired? :disarm!} for the current thread: interrupt!
+  interrupts it until disarm! is called; fired? says whether it has;
+  disarm! also clears a pending interrupt."
   []
   (let [t (Thread/currentThread)
-        armed (atom true)]
-    {:interrupt! #(locking armed (when @armed (.interrupt t)))
+        armed (atom true)
+        fired (atom false)]
+    {:interrupt! #(locking armed (when @armed (reset! fired true) (.interrupt t)))
+     :fired? #(deref fired)
      :disarm! #(do (locking armed (reset! armed false)) (Thread/interrupted))}))
 
 (defn- framed-output
@@ -201,7 +204,7 @@
         err-sink (sink-to 2)
         out-w (:writer out-sink)
         err-w (:writer err-sink)
-        {:keys [interrupt! disarm!]} (interrupt-guard)]
+        {:keys [interrupt! fired? disarm!]} (interrupt-guard)]
     (reset! channel
             (shell/make-channel
              (fn [id mode ^String cmd] (send! "X" [id mode] (.getBytes cmd "UTF-8")))))
@@ -219,6 +222,7 @@
                      (shell/set-context! ctx)
                      (session/eval-string! session code
                                            {:out out-w :err err-w :persist? false
+                                            :interrupt-requested? fired?
                                             :print-value (fn [v] (.write ^Writer out-w (pr-str v))
                                                            (.write ^Writer out-w "\n"))}))
                    (finally (disarm!)))]
@@ -248,14 +252,16 @@
                       (when (seq s)
                         (show! (str held-marker s (when-not (str/ends-with? s "\n") "\n")))))
         sink (output/sink held show!)
-        {:keys [interrupt! disarm!]} (interrupt-guard)]
+        cancelled (atom false)
+        {:keys [interrupt! fired? disarm!]} (interrupt-guard)]
     (reset! channel
             (shell/make-channel
              (fn [id mode ^String cmd]
                (.flush tw)
                (send! "X" [id mode] (.getBytes cmd "UTF-8")))))
-    ;; rebel-readline handles INT itself while editing and restores this after.
-    (.handle term Terminal$Signal/INT (reify Terminal$SignalHandler (handle [_ _] (interrupt!))))
+    ;; Ctrl-C before the editor is drawn cancels the visit; rebel-readline
+    ;; handles INT itself while editing; during the evaluation it interrupts.
+    (.handle term Terminal$Signal/INT (reify Terminal$SignalHandler (handle [_ _] (reset! cancelled true))))
     (frame-reader in
                   (fn [{:keys [type fields payload]}]
                     (case type
@@ -271,16 +277,20 @@
                    (binding [*out* tw *err* tw] (shell/set-context! ctx))
                    (show-held!)
                    (let [line (terminal/read-form-line! term {:ns (session/current-ns session)
-                                                              :history-file history})]
+                                                              :history-file history
+                                                              :cancelled? #(deref cancelled)})]
                      (show-held!)
                      (if-not line
                        :ok
                        (let [w (:writer sink)]
+                         (.handle term Terminal$Signal/INT
+                                  (reify Terminal$SignalHandler (handle [_ _] (interrupt!))))
                          ((:set-live! sink) true)
                          (binding [shell/*channel* @channel
                                    *in* (LineNumberingPushbackReader. (.reader term))]
                            (session/eval-string! session line
                                                  {:out w :err w :persist? true
+                                                  :interrupt-requested? fired?
                                                   :print-value (terminal/value-printer term)})))))
                    (catch Throwable e
                      ;; The editor itself failed (a bad rebel_readline.edn, say).

@@ -12,14 +12,25 @@
            (java.nio.charset StandardCharsets)
            (org.jline.reader EndOfFileException LineReader LineReader$Option
                              Reference UserInterruptException Widget)
-           (org.jline.terminal Size Terminal Terminal$Signal)
+           (org.jline.terminal Attributes Attributes$LocalFlag Size Terminal
+                               Terminal$Signal)
            (org.jline.terminal.impl ExternalTerminal)))
 
+(defn- set-cooked!
+  "Echo and line mode on (true), or off with signals kept (false)."
+  [^Terminal term cooked?]
+  (.setAttributes term (doto (Attributes. (.getAttributes term))
+                         (.setLocalFlag Attributes$LocalFlag/ECHO (boolean cooked?))
+                         (.setLocalFlag Attributes$LocalFlag/ICANON (boolean cooked?)))))
+
 (defn make-terminal
-  "A UTF-8 terminal reading keys from `in` and writing to `out`."
+  "A UTF-8 terminal reading keys from `in` and writing to `out`. Until
+  read-form-line! has run it does not echo, so keys typed before the editor
+  is drawn wait silently for it; Ctrl-C still raises INT."
   ^ExternalTerminal [^InputStream in ^OutputStream out rows cols ^String term-type]
   (doto (ExternalTerminal. "cljsh" term-type in out StandardCharsets/UTF_8)
-    (.setSize (Size. cols rows))))
+    (.setSize (Size. cols rows))
+    (set-cooked! false)))
 
 (defn resize!
   "Set the terminal's size and tell the line editor."
@@ -86,16 +97,22 @@
 (defn read-form-line!
   "Edit one line, pre-filled with (, with the prompt and completion in `ns`.
   Returns the accepted line, or nil when the user left without evaluating
-  (Ctrl-C, Ctrl-D, a blank line, or Backspace over the first ()."
-  [^Terminal term {:keys [ns history-file]}]
-  (binding [api/*terminal* term
-            api/*state* (line-reader-state term (editor-config) history-file)
-            *ns* ns]
-    (try
-      (let [line (rebel/read-line-opts :buffer "(")]
-        (when-not (str/blank? line) line))
-      (catch UserInterruptException _ (Thread/interrupted) nil)
-      (catch EndOfFileException _ (Thread/interrupted) nil))))
+  (Ctrl-C, Ctrl-D, a blank line, or Backspace over the first (). When
+  (cancelled?) is true once the editor is ready (Ctrl-C was typed before it
+  was drawn), returns nil without reading. Afterwards the terminal echoes and
+  reads lines (for *in* during the evaluation)."
+  [^Terminal term {:keys [ns history-file cancelled?] :or {cancelled? (constantly false)}}]
+  (try
+    (binding [api/*terminal* term
+              api/*state* (line-reader-state term (editor-config) history-file)
+              *ns* ns]
+      (when-not (cancelled?)
+        (try
+          (let [line (rebel/read-line-opts :buffer "(")]
+            (when-not (str/blank? line) line))
+          (catch UserInterruptException _ (Thread/interrupted) nil)
+          (catch EndOfFileException _ (Thread/interrupted) nil))))
+    (finally (set-cooked! term true))))
 
 (defn value-printer
   "A function printing a value to `term` syntax-highlighted, as

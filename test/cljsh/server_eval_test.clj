@@ -81,3 +81,10 @@
 (deftest main-rejects-a-bad-shell-pid
   (is (thrown-with-msg? IllegalArgumentException #"--shell-pid"
                         (server/-main "--socket" "/nonexistent/s" "--shell-pid" "abc"))))
+
+(deftest a-read-timeout-is-an-error-not-an-interrupt
+  (tc/with-server [sock {}]
+    (let [r (tc/run-eval sock "(throw (java.net.SocketTimeoutException. \"Read timed out\"))" {})]
+      (is (= 1 (:status r)))
+      (is (re-find #"Read timed out" (:err r)))
+      (is (not (re-find #"Interrupted\." (:err r)))))))

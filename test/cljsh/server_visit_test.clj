@@ -36,7 +36,9 @@
 (deftest leaving-without-evaluating
   (tc/with-server [sock {}]
     (doseq [keys [ctrl-c ctrl-d (str backspace enter) backspace]]
-      (is (= 0 (:status (tc/run-visit sock [[keys nil]] {}))) (pr-str keys)))
+      (let [r (tc/run-visit sock [[keys nil]] {})]
+        (is (= 0 (:status r)) (pr-str keys))
+        (is (re-matches #"user=> \([^\n]*\n?" (:text r)) "only the prompt line: nothing evaluated")))
     ;; backspace over text other than the first "(" is ordinary editing
     (is (re-find #"(?m)^7$" (:text (tc/run-visit sock [["+ 3 44" nil] [backspace nil] [")" nil] [enter nil]] {}))))))
 
@@ -74,3 +76,14 @@
     (is (re-find #"(?m)^4$" (:text (tc/run-visit sock [["+ 2" nil] [{:resize [40 120]} nil] [" 2)" nil] [enter nil]] {}))))
     (is (re-find #"x{1000}\nD 0\n" (:text (tc/run-visit sock [["print (str (apply str (repeat 1048576 \\x)) \"\\nD 0\\n\"))" nil] [enter nil]] {}))))
     (is (re-find #"héllo ✓" (:text (tc/run-visit sock [["str \"héllo ✓\")" nil] [enter nil]] {}))))))
+
+(deftest keys-typed-before-the-editor-is-drawn
+  (tc/with-server [sock {}]
+    (let [r (tc/run-visit sock [["+ 1 2)\r" nil]] {:wait-for-prompt? false})]
+      (is (= 0 (:status r)))
+      (is (.startsWith ^String (:text r) "user=> (") "no echo before the prompt")
+      (is (re-find #"(?m)^3$" (:text r))))
+    ;; a typed-ahead Ctrl-C ends the visit without evaluating
+    (let [r (tc/run-visit sock [[(str ctrl-c "+ 1 2)\r") nil]] {:wait-for-prompt? false})]
+      (is (= 0 (:status r)))
+      (is (not (re-find #"(?m)^3$" (:text r)))))))
