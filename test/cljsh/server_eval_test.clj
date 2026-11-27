@@ -1,6 +1,7 @@
 (ns cljsh.server-eval-test
   (:require [clojure.test :refer [deftest is use-fixtures]]
             [cljsh.native :as native]
+            [cljsh.protocol :as protocol]
             [cljsh.server :as server]
             [cljsh.shell :as shell]
             [cljsh.test-client :as tc])
@@ -41,7 +42,6 @@
 (deftest shell-request-after-connection-ends
   (tc/with-server [sock {}]
     (tc/run-eval sock "(def late (future (Thread/sleep 300) (try (sh* \"ls\") (catch Exception e (ex-message e)))))" {})
-    (Thread/sleep 600)
     (is (re-find #"No shell is listening" (:out (tc/run-eval sock "@late" {}))))))
 
 (deftest startup-file
@@ -81,6 +81,74 @@
 (deftest main-rejects-a-bad-shell-pid
   (is (thrown-with-msg? IllegalArgumentException #"--shell-pid"
                         (server/-main "--socket" "/nonexistent/s" "--shell-pid" "abc"))))
+
+(defn- within
+  "The value of (f), or ::timeout if it takes more than ms (f keeps running)."
+  [ms f]
+  (deref (future (f)) ms ::timeout))
+
+(deftest a-long-evaluation-blocks-nothing
+  (tc/with-server [sock {}]
+    (try
+      (future (tc/run-eval sock "(System/setProperty \"cljsh.test.long\" \"started\") (Thread/sleep 60000)" {}))
+      (tc/wait-until #(System/getProperty "cljsh.test.long") 5000)
+      (let [eval-out (within 5000 #(:out (tc/run-eval sock "(+ 1 2)" {})))
+            visit-text (within 5000 #(:text (tc/run-visit sock [["+ 2 3)" nil] ["\r" nil]] {})))
+            ;; A shell request whose command calls cljsh-eval (sh my-fn, where my-fn does)
+            answer (fn [_ _] {:out (:out (tc/run-eval sock "(+ 40 2)" {}))})
+            nested-out (within 5000 #(:out (tc/run-eval sock "(sh-str my-fn)" {:on-request answer})))]
+        (is (= "3\n" eval-out))
+        (is (re-find #"(?m)^5$" (str visit-text)))
+        (is (= "\"42\"\n" nested-out)))
+      (finally (System/clearProperty "cljsh.test.long")))))
+
+(def ^:private loader-code
+  "(let [l (.getContextClassLoader (Thread/currentThread))]
+     [(instance? clojure.lang.DynamicClassLoader l) (System/identityHashCode l)])")
+
+(deftest one-dynamic-class-loader-for-every-connection
+  (tc/with-server [sock {:rc-content "(def rc-loader (.getContextClassLoader (Thread/currentThread)))"}]
+    (let [a (:out (tc/run-eval sock loader-code {}))
+          b (:out (tc/run-eval sock loader-code {}))]
+      (is (re-matches #"\[true \d+\]\n" a))
+      (is (= a b) "two connections, one loader"))
+    (is (= "true\n" (:out (tc/run-eval sock "(identical? rc-loader (.getContextClassLoader (Thread/currentThread)))" {})))
+        "the startup file loads with it too")
+    ;; What add-lib does once it has resolved a library: add its directory to
+    ;; the loader, then require it, here from another connection.
+    (let [d (tc/temp-dir-with {"cljsh_probe_lib.clj" "(ns cljsh-probe-lib) (def answer 42)"})
+          url (str (.toURL (.toURI (java.io.File. ^String d))))
+          r (tc/run-eval sock (str "(#'clojure.repl.deps/add-loader-url \"" url "\")") {})]
+      (is (= 0 (:status r)) (:err r))
+      (is (= "nil\n42\n" (:out (tc/run-eval sock "(require 'cljsh-probe-lib) cljsh-probe-lib/answer" {})))))))
+
+(defn- abandon-eval
+  "Send an E frame for code, then leave without waiting."
+  [sock code]
+  (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect ch (UnixDomainSocketAddress/of ^String sock))
+    (let [payload (protocol/encode-eval-payload code "/" {})
+          header (.getBytes (str "E " (alength payload) "\n") "UTF-8")]
+      (.write ch (ByteBuffer/wrap header))
+      (.write ch (ByteBuffer/wrap payload)))
+    (Thread/sleep 200)))
+
+(deftest an-abandoned-evaluation-that-ignores-the-interrupt-ends-the-process
+  (let [captured (ByteArrayOutputStream.)
+        original-err System/err]
+    (System/setErr (PrintStream. captured true "UTF-8"))
+    (try
+      (tc/with-server [sock {}]
+        ;; One that stops when interrupted, and one that ignores it (for a while).
+        (abandon-eval sock "(Thread/sleep 60000)")
+        (abandon-eval sock "(loop [] (when (try (Thread/sleep 8000) false (catch InterruptedException _ true)) (recur)))")
+        (let [t0 (System/currentTimeMillis)]
+          (tc/wait-until #(seq @(:exits tc/*server*)) 9000)
+          (is (<= 4500 (- (System/currentTimeMillis) t0)) "after 5 seconds, not at once")
+          (is (= [1] @(:exits tc/*server*)) "once, for the one that ignored it")))
+      (finally (System/setErr original-err)))
+    (is (re-find #"(?m)^cljsh: an evaluation whose client has gone ignored the interrupt for 5 seconds; exiting\.$"
+                 (.toString captured "UTF-8")))))
 
 (deftest a-read-timeout-is-an-error-not-an-interrupt
   (tc/with-server [sock {}]

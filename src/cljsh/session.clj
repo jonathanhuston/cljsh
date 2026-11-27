@@ -23,8 +23,7 @@
                   {#'*ns* user
                    #'*print-namespace-maps* true
                    #'*compile-path* (System/getProperty "clojure.compile.path" "classes")
-                   #'*1 nil #'*2 nil #'*3 nil #'*e nil}))
-     :lock (Object.)}))
+                   #'*1 nil #'*2 nil #'*3 nil #'*e nil}))}))
 
 (defn current-ns [session]
   (get @(:bindings session) #'*ns*))
@@ -63,27 +62,29 @@
 
 (defn eval-string!
   "Evaluate every form in code. interrupt-requested? (optional) is a fn
-  saying whether someone asked to interrupt this evaluation."
+  saying whether someone asked to interrupt this evaluation. Several threads
+  may evaluate at once (a cljsh-eval left running does not hold up a visit):
+  each starts from the bindings last persisted, and with persist? writes its
+  own back when it ends."
   [session code {:keys [out err print-value persist? interrupt-requested?]
                  :or {interrupt-requested? (constantly false)}}]
-  (locking (:lock session)
-    (let [status (atom :ok)]
-      (Var/pushThreadBindings
-       (assoc @(:bindings session) #'*out* out #'*err* err #'*repl* true))
+  (let [status (atom :ok)]
+    (Var/pushThreadBindings
+     (assoc @(:bindings session) #'*out* out #'*err* err #'*repl* true))
+    (try
       (try
-        (try
-          (run-forms code print-value)
-          (catch Throwable e
-            (if (interrupted? e interrupt-requested?)
-              (do (Thread/interrupted)
-                  (say err "Interrupted.\n")
-                  (reset! status :interrupted))
-              (let [triage (-> e Throwable->map main/ex-triage)]
-                (set! *e e)
-                (say err (main/ex-str triage))
-                (reset! status :error)))))
-        (when persist?
-          (reset! (:bindings session) (zipmap persisted-vars (map var-get persisted-vars))))
-        (finally (Var/popThreadBindings)))
-      (Thread/interrupted)
-      @status)))
+        (run-forms code print-value)
+        (catch Throwable e
+          (if (interrupted? e interrupt-requested?)
+            (do (Thread/interrupted)
+                (say err "Interrupted.\n")
+                (reset! status :interrupted))
+            (let [triage (-> e Throwable->map main/ex-triage)]
+              (set! *e e)
+              (say err (main/ex-str triage))
+              (reset! status :error)))))
+      (when persist?
+        (reset! (:bindings session) (zipmap persisted-vars (map var-get persisted-vars))))
+      (finally (Var/popThreadBindings)))
+    (Thread/interrupted)
+    @status))

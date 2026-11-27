@@ -75,6 +75,38 @@
         (is (= 1 (count (re-seq #"Interrupted\." (:text r)))) (:text r))))
     (is (re-find #"(?m)^3$" (:text (tc/run-visit sock [["+ 1 2)" nil] [enter nil]] {}))))))
 
+(defn- within
+  "The value of (f), or ::timeout if it takes more than ms (f keeps running)."
+  [ms f]
+  (deref (future (f)) ms ::timeout))
+
+(def ^:private typed-ahead
+  "Well over 64 KB of keys typed during an evaluation that does not read them."
+  (repeat 32 [(str (apply str (repeat 4095 \a)) "\r") nil]))
+
+(deftest typed-ahead-input-never-blocks-the-connection
+  (tc/with-server [sock {}]
+    ;; Ctrl-C still interrupts, promptly, with one report.
+    (let [t0 (System/currentTimeMillis)
+          r (within 15000 #(tc/run-visit sock (concat [["Thread/sleep 60000)" nil] [enter #"sleep 60000\)\n"]]
+                                                    typed-ahead
+                                                    [[ctrl-c #"Interrupted\."]])
+                                         {}))]
+      (is (map? r) "the visit ended")
+      (is (< (- (System/currentTimeMillis) t0) 10000))
+      (is (= 1 (:status r)))
+      (is (= 1 (count (re-seq #"Interrupted\." (str (:text r)))))))
+    ;; A shell request's result still arrives while those keys are unread.
+    (let [r (within 15000 #(tc/run-visit sock (concat [["do (Thread/sleep 1500) (sh-str echo r-ok))" nil]
+                                                        [enter #"r-ok\)\)\n"]]
+                                                       typed-ahead
+                                                       [[{:sleep 1} #"\"r-ok\""]])
+                                          {:on-request (fn [_ _] {:out "r-ok\n"})}))]
+      (is (map? r) "the visit ended")
+      (is (= 0 (:status r)))
+      (is (re-find #"\"r-ok\"" (str (:text r)))))
+    (is (re-find #"(?m)^3$" (str (within 10000 #(:text (tc/run-visit sock [["+ 1 2)" nil] [enter nil]] {}))))))))
+
 (deftest history-size-resize-and-big-output
   (tc/with-server [sock {}]
     (tc/run-visit sock [["+ 20 22)" nil] [enter nil]] {:cwd (tc/temp-dir-with {})})

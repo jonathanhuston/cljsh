@@ -10,7 +10,7 @@
             [cljsh.session :as session]
             [cljsh.shell :as shell]
             [cljsh.terminal :as terminal])
-  (:import (clojure.lang LineNumberingPushbackReader)
+  (:import (clojure.lang DynamicClassLoader LineNumberingPushbackReader)
            (java.lang ProcessHandle)
            (java.io BufferedInputStream BufferedOutputStream ByteArrayOutputStream
                     InputStream IOException OutputStream Writer)
@@ -59,6 +59,14 @@
   (or (some-> e Throwable->map clojure.main/ex-triage :clojure.error/cause)
       (some-> e ex-message)
       (some-> e class .getName)))
+
+(defn- with-context-loader
+  "Call (f) with loader as the current thread's context class loader."
+  [loader f]
+  (let [t (Thread/currentThread)
+        before (.getContextClassLoader t)]
+    (.setContextClassLoader t loader)
+    (try (f) (finally (.setContextClassLoader t before)))))
 
 (defn- load-rc!
   "Load the startup file into `user`; its output and any error are held, in
@@ -189,15 +197,50 @@
       (flush [] (locking buf (emit!)))
       (close [] (.flush ^OutputStream this)))))
 
+(def ^:private abandoned-grace-ms 5000)
+
+(defn- end-if-abandoned!
+  "Called when the client of an evaluation has gone, after interrupting it. An
+  evaluation that ignores the interrupt would run on unseen for as long as the
+  process lives, so if it has not finished (finished is not realized) within
+  abandoned-grace-ms, say so in the log and call (exit-fn 1)."
+  [finished exit-fn]
+  (when (= ::running (deref finished abandoned-grace-ms ::running))
+    (.println System/err (str "cljsh: an evaluation whose client has gone ignored the interrupt for "
+                              (quot abandoned-grace-ms 1000) " seconds; exiting."))
+    (exit-fn 1)))
+
+(defn- key-feeder
+  "Start a thread that writes the byte arrays given to (offer! bytes) to out,
+  in order. offer! never blocks: during an evaluation that does not read the
+  terminal nobody drains out, and keys that no longer fit in the queue are
+  dropped. (stop!) ends the thread."
+  [^OutputStream out]
+  (let [q (ArrayBlockingQueue. 256)
+        t (doto (Thread.
+                 (fn []
+                   (try
+                     (loop []
+                       (doto out (.write ^bytes (.take q)) (.flush))
+                       (recur))
+                     (catch InterruptedException _ nil)
+                     (catch IOException _ nil)))      ; stopped while writing, or closed
+                 "cljsh-connection-keys")
+            (.setDaemon true)
+            (.start))]
+    {:offer! (fn [^bytes bs] (.offer q bs))
+     :stop! #(.interrupt t)}))
+
 (defn- deliver-shell-result! [channel fields payload]
   (let [[id status] fields]
     (shell/deliver-result! channel (parse-long id) (parse-long status) payload)))
 
 (defn- eval-connection!
   "Serve an E connection whose first frame has been read."
-  [{:keys [session held]} ^InputStream in ^OutputStream out payload]
+  [{:keys [session held exit-fn]} ^InputStream in ^OutputStream out payload]
   (let [{:keys [code] :as ctx} (protocol/decode-eval-payload payload)
         channel (atom nil)
+        finished (promise)
         {:keys [send! finish!]} (frame-writer out #(some-> @channel shell/close-channel!))
         sink-to (fn [fd] (output/sink held #(send! "O" [fd] (.getBytes ^String % "UTF-8"))))
         out-sink (sink-to 1)
@@ -216,7 +259,8 @@
                   (fn []
                     ;; Client gone (or connection closed by us after D).
                     (shell/close-channel! @channel)
-                    (interrupt!)))
+                    (interrupt!)
+                    (end-if-abandoned! finished exit-fn)))
     (let [status (try
                    (binding [shell/*channel* @channel *out* out-w *err* err-w]
                      (shell/set-context! ctx)
@@ -225,7 +269,7 @@
                                             :interrupt-requested? fired?
                                             :print-value (fn [v] (.write ^Writer out-w (pr-str v))
                                                            (.write ^Writer out-w "\n"))}))
-                   (finally (disarm!)))]
+                   (finally (disarm!) (deliver finished true)))]
       ((:set-live! out-sink) false)
       ((:set-live! err-sink) false)
       (shell/close-channel! @channel)
@@ -237,13 +281,15 @@
 (defn- visit-connection!
   "Serve a V connection whose first frame has been read: edit one line with
   rebel-readline on a terminal over the connection, then evaluate it."
-  [{:keys [session held history]} ^InputStream in ^OutputStream out [rows cols] payload]
+  [{:keys [session held history exit-fn]} ^InputStream in ^OutputStream out [rows cols] payload]
   (let [ctx (protocol/decode-context payload)
         channel (atom nil)
+        evaluating (atom false)
+        finished (promise)
         {:keys [send! finish!]} (frame-writer out #(some-> @channel shell/close-channel!))
         term-out (framed-output #(send! "O" [1] %))
         keys-in (NonBlockingPumpInputStream. 8192)
-        keys-out (.getOutputStream keys-in)
+        {:keys [offer! stop!]} (key-feeder (.getOutputStream keys-in))
         term (terminal/make-terminal keys-in term-out (parse-long rows) (parse-long cols)
                                      (or (not-empty (get (:env ctx) "TERM")) "xterm-256color"))
         tw (.writer term)
@@ -265,14 +311,24 @@
     (frame-reader in
                   (fn [{:keys [type fields payload]}]
                     (case type
-                      "I" (doto keys-out (.write ^bytes payload) (.flush))
+                      ;; Never blocks, so R frames and Ctrl-C always get through.
+                      ;; During the evaluation a Ctrl-C interrupts it from here:
+                      ;; keys typed before it may be stuck in a full queue.
+                      "I" (let [^bytes bs payload]
+                            (if (and @evaluating (some #(= 3 %) bs))
+                              (do (interrupt!)
+                                  (let [others (byte-array (remove #(= 3 %) bs))]
+                                    (when (pos? (alength others)) (offer! others))))
+                              (offer! bs)))
                       "W" (let [[r c] fields] (terminal/resize! term (parse-long r) (parse-long c)))
                       "R" (deliver-shell-result! @channel fields payload)
                       nil))
                   (fn []
+                    (stop!)
                     (quietly #(.close keys-in))
                     (shell/close-channel! @channel)
-                    (interrupt!)))
+                    (interrupt!)
+                    (when @evaluating (end-if-abandoned! finished exit-fn))))
     (let [status (try
                    (binding [*out* tw *err* tw] (shell/set-context! ctx))
                    (show-held!)
@@ -285,6 +341,7 @@
                        (let [w (:writer sink)]
                          (.handle term Terminal$Signal/INT
                                   (reify Terminal$SignalHandler (handle [_ _] (interrupt!))))
+                         (reset! evaluating true)
                          ((:set-live! sink) true)
                          (binding [shell/*channel* @channel
                                    *in* (LineNumberingPushbackReader. (.reader term))]
@@ -299,9 +356,11 @@
                      :error)
                    (finally
                      (disarm!)
+                     (deliver finished true)
                      ((:set-live! sink) false)))]
       (shell/close-channel! @channel)
       (quietly #(.flush tw))
+      (stop!)
       (quietly #(.close term))
       (.flush term-out)
       (send! "D" [(if (= :ok status) 0 1)] nil)
@@ -343,7 +402,7 @@
     (.setDaemon true)
     (.start)))
 
-(defn- accept-loop [state ^ServerSocketChannel server]
+(defn- accept-loop [{:keys [^ClassLoader loader] :as state} ^ServerSocketChannel server]
   (doto (Thread.
          (fn []
            (try
@@ -351,11 +410,13 @@
                (let [ch (.accept server)]
                  (swap! (:connections state) conj ch)
                  (doto (Thread. #(handle-connection state ch) "cljsh-connection")
+                   (.setContextClassLoader loader)
                    (.setDaemon true)
                    (.start)))
                (recur))
              (catch ClosedChannelException _ nil)))
          "cljsh-accept")
+    (.setContextClassLoader loader)
     (.setDaemon true)
     (.start)))
 
@@ -365,9 +426,13 @@
   (let [state {:session (session/create)
                :held (output/held-buffer)
                :history history
+               :exit-fn exit-fn
+               ;; One loader for every evaluation, as clojure.main/repl sets
+               ;; one up: add-lib adds the library's jars to it.
+               :loader (DynamicClassLoader. (.getContextClassLoader (Thread/currentThread)))
                :connections (atom #{})}
         _ (binding [*ns* (the-ns 'user)] (refer 'cljsh.core))
-        _ (load-rc! state rc)
+        _ (with-context-loader (:loader state) #(load-rc! state rc))
         path (->path socket)
         _ (Files/deleteIfExists path)
         server (doto (ServerSocketChannel/open StandardProtocolFamily/UNIX)
