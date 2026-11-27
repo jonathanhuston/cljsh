@@ -1,0 +1,288 @@
+# cljsh: Clojure at the zsh prompt.
+#
+# Source this file from .zshrc (it also works as an oh-my-zsh custom plugin).
+# Each interactive shell gets its own Clojure process, started on first use
+# (or when the shell starts, with CLJSH_PREWARM=1) and stopped when the shell
+# exits. The two talk the framed protocol over a Unix socket.
+
+[[ -o interactive ]] || return 0
+
+zmodload zsh/net/socket zsh/zselect zsh/system zsh/datetime || return 1
+autoload -Uz add-zsh-hook
+
+typeset -g CLJSH_HOME=${${(%):-%x}:A:h}
+typeset -g _cljsh_pid _cljsh_sock
+
+# ---------------------------------------------------------------- messages
+
+# Print a line on the terminal (stderr when there is none), never on stdout.
+_cljsh_tell() {
+  { print -r -- "$1" >/dev/tty } 2>/dev/null || print -ru2 -- "$1"
+}
+
+_cljsh_lost_contact() {
+  _cljsh_tell 'cljsh: lost contact with the Clojure process. The next ( starts a fresh one.'
+}
+
+# ---------------------------------------------------------------- the process
+
+# Set the runtime paths, which depend only on the main shell's pid ($$ is
+# that pid in a subshell too).
+_cljsh_paths() {
+  typeset -g _cljsh_runtime=${${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}%/}/cljsh-$UID
+  typeset -g _cljsh_sock=$_cljsh_runtime/$$.sock
+  typeset -g _cljsh_pidfile=$_cljsh_runtime/$$.pid
+  typeset -g _cljsh_log=$_cljsh_runtime/$$.log
+}
+
+_cljsh_alive() {
+  [[ $_cljsh_pid == <1-> ]] && kill -0 $_cljsh_pid 2>/dev/null
+}
+
+# Whether pid $1 is a cljsh server (and not a process that reused its pid).
+_cljsh_is_server() {
+  [[ $1 == <1-> && $(ps -o command= -p $1 2>/dev/null) == *cljsh.server* ]]
+}
+
+_cljsh_accepts() {
+  zsocket $_cljsh_sock 2>/dev/null || return 1
+  exec {REPLY}>&-
+}
+
+# Start the process in the background, without waiting for it.
+_cljsh_launch() {
+  emulate -L zsh
+  setopt localoptions no_monitor no_notify
+  _cljsh_paths
+  mkdir -p -m 700 -- $_cljsh_runtime 2>/dev/null && chmod 700 $_cljsh_runtime || return 1
+  local history=${XDG_STATE_HOME:-$HOME/.local/state}/cljsh/history
+  mkdir -p -- ${history:h} 2>/dev/null
+  local -a opts=(${=${CLJSH_JVM_OPTS--XX:+UseSerialGC -Xmx1g -XX:TieredStopAtLevel=1}}
+                 --enable-native-access=ALL-UNNAMED)
+  rm -f -- $_cljsh_sock
+  ( builtin cd -q -- $_cljsh_runtime &&
+      exec clojure -Sdeps "{:deps {cljsh/cljsh {:local/root \"$CLJSH_HOME\"}}}" -J${^opts} \
+        -M -m cljsh.server --socket $_cljsh_sock --shell-pid $$ \
+        --history $history --rc ${CLJSH_RC:-$HOME/.cljshrc}
+  ) </dev/null >$_cljsh_log 2>&1 &!
+  _cljsh_pid=$!
+  print -r -- $_cljsh_pid >$_cljsh_pidfile
+}
+
+# Make sure the process is up and accepting connections, starting it if need
+# be. Returns 1, after saying so, if it does not start.
+_cljsh_ensure_server() {
+  emulate -L zsh
+  _cljsh_paths
+  if [[ -z $_cljsh_pid && -r $_cljsh_pidfile ]]; then
+    local saved
+    read -r saved <$_cljsh_pidfile && _cljsh_pid=$saved
+  fi
+  _cljsh_alive && _cljsh_accepts && return 0
+  _cljsh_alive && ! _cljsh_is_server $_cljsh_pid && _cljsh_pid=
+  if _cljsh_alive; then
+    # Alive, with a socket that refuses connections: not something to wait for.
+    if [[ -S $_cljsh_sock ]]; then
+      kill $_cljsh_pid 2>/dev/null
+      _cljsh_launch
+    fi
+  else
+    _cljsh_launch
+  fi
+  local tty notice=0
+  { exec {tty}>/dev/tty } 2>/dev/null && { print -rn -u $tty -- 'cljsh: starting Clojure…'; notice=1 }
+  local -F deadline=$(( EPOCHREALTIME + ${CLJSH_START_TIMEOUT:-30} ))
+  local ok=1
+  while (( EPOCHREALTIME < deadline )); do
+    if _cljsh_accepts; then ok=0; break; fi
+    _cljsh_alive || break
+    zselect -t 10 2>/dev/null
+  done
+  (( notice )) && print -rn -u $tty -- $'\r\e[K'
+  [[ -n $tty ]] && exec {tty}>&-
+  if (( ok )); then
+    _cljsh_alive && kill $_cljsh_pid 2>/dev/null
+    _cljsh_tell "cljsh: Clojure did not start (see $_cljsh_log)."
+  fi
+  return $ok
+}
+
+_cljsh_stop_server() {
+  emulate -L zsh
+  _cljsh_paths
+  local pid=$_cljsh_pid
+  [[ -z $pid && -r $_cljsh_pidfile ]] && read -r pid <$_cljsh_pidfile
+  _cljsh_is_server $pid && kill $pid 2>/dev/null
+  rm -f -- $_cljsh_sock $_cljsh_pidfile
+  _cljsh_pid=
+}
+
+_cljsh_zshexit() {
+  (( ZSH_SUBSHELL )) || _cljsh_stop_server
+}
+
+# ---------------------------------------------------------------- frames
+# These count lengths in bytes: callers run under no_multibyte.
+
+# Send one frame: header fields (without the length), then the payload.
+_cljsh_send_frame() {
+  print -rn -u $1 -- "$2 ${#3}"$'\n'"$3"
+}
+
+# Copy exactly n bytes from fd `from` to fd `to`. Fails at end of input.
+_cljsh_copy_bytes() {
+  local from=$1 to=$2 got
+  local -i left=$3
+  while (( left > 0 )); do
+    sysread -c got -s $(( left < 65536 ? left : 65536 )) -i $from -o $to
+    case $? in
+      0|3) ;;                   # 3: the reader went away; keep draining
+      *) return 1 ;;
+    esac
+    (( left -= got ))
+  done
+  return 0
+}
+
+# Read exactly n bytes from fd into REPLY. Fails at end of input.
+_cljsh_read_bytes() {
+  local fd=$1 chunk
+  local -i left=$2
+  REPLY=
+  while (( left > 0 )); do
+    sysread -s $left -i $fd chunk || return 1
+    REPLY+=$chunk
+    (( left -= ${#chunk} ))
+  done
+  return 0
+}
+
+# The context record: cwd, then NAME=value for every exported variable, each
+# ended by a NUL. Set in REPLY.
+_cljsh_context() {
+  local name
+  REPLY=$PWD$'\0'
+  for name in ${(k)parameters[(R)*export*]}; do
+    REPLY+="$name=${(P)name}"$'\0'
+  done
+}
+
+# Run a shell command with the options the user had when cljsh was called.
+_cljsh_run_user_command() {
+  setopt localoptions
+  if (( ${+_cljsh_user_options} )); then
+    local _cljsh_o
+    for _cljsh_o in ${(k)_cljsh_user_options}; do
+      [[ $_cljsh_o == localoptions ||
+         $options[$_cljsh_o] == $_cljsh_user_options[$_cljsh_o] ]] ||
+        options[$_cljsh_o]=$_cljsh_user_options[$_cljsh_o]
+    done 2>/dev/null
+  fi
+  eval "$1"
+}
+
+# Carry out a shell request and send its R frame on $_cljsh_conn.
+_cljsh_handle_request() {
+  emulate -L zsh
+  setopt localoptions no_multibyte
+  local _cljsh_id=$1 _cljsh_rmode=$2 _cljsh_command=$3 _cljsh_out= _cljsh_tmp _cljsh_tfd
+  local -i _cljsh_status
+  case $_cljsh_rmode in
+    c)
+      _cljsh_tmp=$_cljsh_runtime/$$.$sysparams[pid].out
+      _cljsh_run_user_command "$_cljsh_command" >$_cljsh_tmp
+      _cljsh_status=$?
+      if exec {_cljsh_tfd}<$_cljsh_tmp; then
+        local _cljsh_chunk
+        while sysread -i $_cljsh_tfd _cljsh_chunk; do _cljsh_out+=$_cljsh_chunk; done
+        exec {_cljsh_tfd}<&-
+      fi
+      rm -f -- $_cljsh_tmp
+      ;;
+    q)
+      _cljsh_run_user_command "$_cljsh_command" >/dev/null 2>&1
+      _cljsh_status=$?
+      ;;
+    *)
+      _cljsh_run_user_command "$_cljsh_command"
+      _cljsh_status=$?
+      ;;
+  esac
+  _cljsh_send_frame $_cljsh_conn "R $_cljsh_id $_cljsh_status" "$_cljsh_out"
+}
+
+# The frame loop of one connection, in mode `eval` (output to fds 1 and 2) or
+# `visit` (output to the terminal). Returns the D status, or 2 after saying
+# contact was lost.
+_cljsh_converse() {
+  emulate -L zsh
+  setopt localoptions no_multibyte
+  local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to
+  local -a _cljsh_fields
+  while true; do
+    if ! IFS=' ' read -r -u $_cljsh_conn -A _cljsh_fields; then
+      _cljsh_lost_contact
+      return 2
+    fi
+    case $_cljsh_fields[1] in
+      O)
+        if [[ $_cljsh_cmode == eval ]]; then
+          [[ $_cljsh_fields[2] == 2 ]] && _cljsh_to=2 || _cljsh_to=1
+        else
+          _cljsh_to=$_cljsh_tty
+        fi
+        _cljsh_copy_bytes $_cljsh_conn $_cljsh_to $_cljsh_fields[3] || { _cljsh_lost_contact; return 2 }
+        ;;
+      X)
+        _cljsh_read_bytes $_cljsh_conn $_cljsh_fields[4] || { _cljsh_lost_contact; return 2 }
+        _cljsh_handle_request $_cljsh_fields[2] $_cljsh_fields[3] "$REPLY"
+        ;;
+      D)
+        return $_cljsh_fields[2]
+        ;;
+      *)
+        _cljsh_lost_contact
+        return 2
+        ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- cljsh-eval
+
+# Evaluate the arguments, joined with spaces, as Clojure in this shell's
+# process. Results go to stdout, errors to stderr; status 1 on an exception.
+cljsh-eval() {
+  local -A _cljsh_user_options
+  _cljsh_user_options=("${(@kv)options}")
+  emulate -L zsh
+  setopt localoptions no_multibyte
+  local _cljsh_code=${(j: :)@} _cljsh_conn
+  _cljsh_ensure_server || return 2
+  if ! zsocket $_cljsh_sock 2>/dev/null; then
+    _cljsh_lost_contact
+    return 2
+  fi
+  _cljsh_conn=$REPLY
+  {
+    _cljsh_context
+    if _cljsh_send_frame $_cljsh_conn E "$_cljsh_code"$'\0'"$REPLY" 2>/dev/null; then
+      _cljsh_converse $_cljsh_conn eval
+    else
+      _cljsh_lost_contact
+      return 2
+    fi
+  } always {
+    exec {_cljsh_conn}>&-
+  }
+}
+
+add-zsh-hook zshexit _cljsh_zshexit
+if [[ -z $_cljsh_pid ]]; then
+  # First load in this shell: a pid file for this shell's pid is a former shell's.
+  _cljsh_paths
+  rm -f -- $_cljsh_pidfile
+fi
+if [[ $CLJSH_PREWARM == 1 ]] && ! _cljsh_alive; then
+  _cljsh_launch
+fi
