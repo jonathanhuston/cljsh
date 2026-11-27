@@ -33,7 +33,7 @@
   - runtime dir: `${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/cljsh-$UID` (mode 700); socket `<runtime>/<shell pid>.sock`; server log `<runtime>/<shell pid>.log`
   - history: `${XDG_STATE_HOME:-$HOME/.local/state}/cljsh/history`
   - startup file: `${CLJSH_RC:-$HOME/.cljshrc}`
-  - `CLJSH_JVM_OPTS` default `-XX:+UseSerialGC -Xmx1g -XX:TieredStopAtLevel=1` (measured here: 139 MB and 2.5 s start, against 541 MB and 3.1 s untuned); `--enable-native-access=ALL-UNNAMED` is always added
+  - `CLJSH_JVM_OPTS` default `-XX:+UseSerialGC -Xmx1g -XX:TieredStopAtLevel=1 -Xms16m -XX:MaxNewSize=32m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30` (amended 2026-11-27 during Task 9: measured with the user's real `~/.clojure/deps.edn`, 132 MB after a first visit and 196 MB after a heavy one, 1.3–1.5 s start; the earlier three-option default measured 468 MB with that config); `--enable-native-access=ALL-UNNAMED` is always added
   - `CLJSH_PREWARM=1` starts the process when the shell starts; `CLJSH_START_TIMEOUT` default `30` seconds
 - Launch command, run with the runtime dir as working directory and detached (`&!`, output to the log, stdin from `/dev/null`):
   `clojure -Sdeps "{:deps {cljsh/cljsh {:local/root \"$CLJSH_HOME\"}}}" -J<each opt> -M -m cljsh.server --socket <sock> --shell-pid $$ --history <history> --rc <rc>`
@@ -749,5 +749,5 @@ Expected: all PASS, no skipped tests.
 ## Not in this plan (deliberately)
 
 - Erasing the leftover empty prompt line above the Clojure line (spec: optional polish).
-- Class-data sharing to shorten the start further; the chosen JVM options already bring it to about 2.5 s.
+- Class-data sharing to shorten the start further; the chosen JVM options already bring it to about 1.5 s.
 - Everything listed under the spec's Non-goals, including stage two.

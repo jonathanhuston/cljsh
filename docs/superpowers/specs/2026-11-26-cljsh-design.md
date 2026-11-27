@@ -82,6 +82,9 @@ These would make it a failure even if it "works":
   writes and child processes follow the new directory, but `File.getAbsolutePath` and
   `Path.toAbsolutePath` still answer with the startup directory. (measured)
 - An untuned process with rebel-readline loaded uses about 480 MB of memory. (measured)
+  With Jonathan's `~/.clojure/deps.edn` on the classpath (ClojureScript and figwheel are
+  top-level deps there) even a lightly tuned process reached about 470 MB; capping the
+  young generation brings it to 130–200 MB. (measured during the build, 2026-11-27)
 
 ## Approaches
 
