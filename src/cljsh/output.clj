@@ -27,7 +27,10 @@
         writer (proxy [java.io.Writer] []
                  (write
                    ([x]
-                    (let [s (if (integer? x) (String/valueOf (char x)) (str x))]
+                    (let [s (cond
+                              (integer? x) (String/valueOf (char (bit-and x 0xFFFF)))
+                              (instance? (Class/forName "[C") x) (String. ^chars x)
+                              :else (str x))]
                       (locking lock
                         (if @live
                           (try (write-fn s) (catch Throwable _ nil))
