@@ -61,6 +61,47 @@ class VisitTests:
         z.send("echo done-typing\r"); z.wait_for_match(r"(?m)^done-typing$")
         self.assertNotIn("=> (", z.text())
 
+    def test_paren_in_history_search(self):
+        z = self.z
+        z.send("bindkey '^R' history-incremental-search-backward; echo 'isearch(probe)'\r")
+        z.wait_for_match(r"(?m)^isearch\(probe\)$"); z.wait_for_prompt()
+        z.clear()
+        # ( is part of what is searched for, first in the search or later.
+        z.send("\x12(probe)"); z.wait_for_match(r"(?m)^bck-i-search: \(probe\)_$")
+        z.send("\r"); z.wait_for_match(r"(?m)^isearch\(probe\)$"); z.wait_for_prompt()
+        self.assertNotIn("=> (", z.text())
+
+    def test_paren_in_the_minibuffer_is_ordinary(self):
+        z = self.z
+        z.send("autoload -Uz read-from-minibuffer; zle -N read-from-minibuffer; "
+               "bindkey '^Xm' read-from-minibuffer\r"); z.wait_for_prompt()
+        z.send("\x18m(mini"); z.wait_for_match(r"(?m)^\? \(mini$")
+        z.send("\r\x15"); z.wait_for_prompt()
+        z.send("echo after-''minibuffer\r"); z.wait_for_match(r"(?m)^after-minibuffer$"); z.wait_for_prompt()
+        self.assertNotIn("=> (", z.text())
+
+    def test_url_quote_magic_still_quotes(self):
+        # oh-my-zsh installs url-quote-magic as self-insert.
+        z = self.z
+        z.send("autoload -Uz url-quote-magic; zle -N self-insert url-quote-magic\r"); z.wait_for_prompt()
+        try:
+            z.send("echo http://x.org/a(b)")
+            z.wait_for_match(r"(?m)^ZSH> echo http://x\.org/a\\\(b\\\)$")
+        finally:
+            z.send("\x15zle -A .self-insert self-insert\r"); z.wait_for_prompt()
+
+    def test_paren_works_after_precmd_hooks_are_reset(self):
+        # As a framework may do, after the plugin was sourced.
+        z = self.z
+        z.send("precmd_functions=()\r"); z.wait_for_prompt()
+        form(z, "+ 9 9)", "=> "); z.wait_for_match(r"(?m)^18$"); z.wait_for_prompt()
+
+    def test_process_does_not_hold_the_terminal(self):
+        # The first visit started the process, with the terminal open.
+        z = self.z
+        z.send("print -r -- tty-fds=$(lsof -a -p $_cljsh_pid -F n 2>/dev/null | grep -c '^n/dev/tty')\r")
+        z.wait_for_match(r"(?m)^tty-fds=0$"); z.wait_for_prompt()
+
     def test_pasted_form_stays_zsh(self):
         z = self.z
         z.send("\x1b[200~(+ 1 2)\x1b[201~"); z.wait_for("(+ 1 2)")
@@ -86,6 +127,20 @@ class VisitTests:
             z.wait_for("/usr/local ZSH>")
             z.send("pwd\r"); z.wait_for_match(r"(?m)^/usr/local$")
         finally:
+            self._restore_prompt()
+
+    def test_cd_result_is_only_the_directory(self):
+        # What cd prints (cd -, a chpwd hook) is shown, and is not the result.
+        z = self.z
+        z.send("e2e_cd_hook() { echo chpwd-said }; chpwd_functions+=(e2e_cd_hook); builtin cd -q /tmp\r")
+        z.wait_for_prompt()
+        try:
+            form(z, 'cd "/usr/local")', "=> "); z.wait_for_match(r'(?m)^"/usr/local"$')
+            self.assertRegex(z.text(), r"(?m)^chpwd-said$"); z.wait_for_prompt()
+            form(z, 'cd "-")', "=> "); z.wait_for_match(r'(?m)^"/tmp"$'); z.wait_for_prompt()
+            z.send("print -r -- now-in=$PWD\r"); z.wait_for_match(r"(?m)^now-in=/tmp$"); z.wait_for_prompt()
+        finally:
+            z.send("chpwd_functions=(${chpwd_functions:#e2e_cd_hook})\r")
             self._restore_prompt()
 
     def test_shell_context(self):

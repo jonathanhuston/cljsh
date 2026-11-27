@@ -1,12 +1,13 @@
 """End to end: cljsh-eval and the Clojure process's lifecycle, in a real zsh."""
 import os
+import re
 import shutil
 import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ptyscreen import (PLUGIN, ZshSession, alive, leftover_servers,  # noqa: E402
+from ptyscreen import (PLUGIN, ZshSession, alive, form, leftover_servers,  # noqa: E402
                        server_pids, wait_until)
 
 
@@ -97,6 +98,49 @@ class LifecycleTests(unittest.TestCase):
         finally:
             z.close()
         wait_until(lambda: not server_pids(z.dir), 8)
+
+    def test_exec_zsh_keeps_the_process(self):
+        # As omz reload and p10k configure do: the same pid, a new zsh, the plugin again.
+        z = ZshSession("bare1")
+        try:
+            z.send("cljsh-eval '(def kept-across-exec 7)'\r")
+            z.wait_for_match(r"(?m)^#'user/kept-across-exec$", timeout=40); z.wait_for_prompt()
+            before = server_pids(z.dir)
+            self.assertEqual(1, len(before))
+            z.send("exec zsh -f -i\r"); z.send("PS1='ZSH> '\r")
+            z.send(f"source {PLUGIN}; print -r -- __re''sourced__\r")
+            z.wait_for_match(r"(?m)^__resourced__$"); z.wait_for_prompt()
+            form(z, "inc kept-across-exec)", "=> ", timeout=40); z.wait_for_match(r"(?m)^8$"); z.wait_for_prompt()
+            self.assertEqual(before, server_pids(z.dir))
+        finally:
+            z.close()
+        wait_until(lambda: not server_pids(z.dir), 8)
+
+    def test_refuses_a_runtime_dir_that_is_a_symlink(self):
+        z = ZshSession("bare1", cols=250)
+        try:
+            elsewhere = os.path.join(z.dir, "elsewhere")
+            os.mkdir(elsewhere, 0o700)
+            runtime = os.path.join(z.dir, f"cljsh-{os.getuid()}")
+            os.symlink(elsewhere, runtime)
+            z.send("cljsh-eval '(+ 1 2)'; echo st=$?\r"); z.wait_for_match(r"(?m)^st=2$")
+            self.assertRegex(z.text(), r"(?m)^" + re.escape(f"cljsh: refusing to use {runtime}") + "$")
+            self.assertEqual([], os.listdir(elsewhere))
+            self.assertEqual([], server_pids(z.dir))
+        finally:
+            z.close()
+
+    def test_ctrl_c_while_cljsh_eval_waits_for_the_start(self):
+        z = ZshSession("bare1")
+        try:
+            count = "e2e_fds=(/dev/fd/*(N)); print -r -- fds-{}=$#e2e_fds\r"
+            z.send(count.format("a")); fds = z.wait_for_match(r"(?m)^fds-a=(\d+)$").group(1); z.wait_for_prompt()
+            z.send("cljsh-eval '(+ 1 2)'\r"); z.wait_for("cljsh: starting Clojure…", timeout=5)
+            z.send("\x03"); z.wait_for_prompt(timeout=5)
+            self.assertNotIn("starting Clojure", z.text())
+            z.send(count.format("b")); z.wait_for_match(rf"(?m)^fds-b={fds}$"); z.wait_for_prompt()
+        finally:
+            z.close()
 
     def test_prewarm(self):
         z = ZshSession("bare1", env={"CLJSH_PREWARM": "1"})

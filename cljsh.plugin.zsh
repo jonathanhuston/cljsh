@@ -60,6 +60,25 @@ _cljsh_is_server() {
   [[ $1 == <1-> && $(ps -o command= -p $1 2>/dev/null) == *cljsh.server* ]]
 }
 
+# Whether pid $1 is the cljsh server of a shell with this shell's pid: one
+# this shell started before it ran `exec zsh`.
+_cljsh_is_own_server() {
+  [[ $1 == <1-> && $(ps -o command= -p $1 2>/dev/null) == *cljsh.server*" --shell-pid $$ "* ]]
+}
+
+# Make the runtime directory if there is none. Returns 1, after saying so,
+# unless it is a directory of this user's and not a symlink: whoever serves
+# the socket in it chooses what zsh evaluates.
+_cljsh_runtime_ok() {
+  [[ -e $_cljsh_runtime || -h $_cljsh_runtime ]] ||
+    mkdir -p -m 700 -- $_cljsh_runtime 2>/dev/null
+  if [[ -d $_cljsh_runtime && -O $_cljsh_runtime && ! -h $_cljsh_runtime ]]; then
+    return 0
+  fi
+  _cljsh_tell "cljsh: refusing to use $_cljsh_runtime"
+  return 1
+}
+
 _cljsh_accepts() {
   zsocket $_cljsh_sock 2>/dev/null || return 1
   exec {REPLY}>&-
@@ -70,7 +89,7 @@ _cljsh_launch() {
   emulate -L zsh
   setopt localoptions no_monitor no_notify
   _cljsh_paths
-  mkdir -p -m 700 -- $_cljsh_runtime 2>/dev/null && chmod 700 $_cljsh_runtime || return 1
+  _cljsh_runtime_ok && chmod 700 $_cljsh_runtime || return 1
   local history=${XDG_STATE_HOME:-$HOME/.local/state}/cljsh/history
   mkdir -p -- ${history:h} 2>/dev/null
   # A small young generation, and a heap that gives memory back: with a large
@@ -78,8 +97,10 @@ _cljsh_launch() {
   # of -Xmx and stays resident.
   local -a opts=(${=${CLJSH_JVM_OPTS--XX:+UseSerialGC -Xmx1g -XX:TieredStopAtLevel=1 -Xms16m -XX:MaxNewSize=32m -XX:MinHeapFreeRatio=10 -XX:MaxHeapFreeRatio=30}}
                  --enable-native-access=ALL-UNNAMED)
-  rm -f -- $_cljsh_sock
-  ( builtin cd -q -- $_cljsh_runtime &&
+  [[ -e $_cljsh_sock ]] && rm -f -- $_cljsh_sock
+  # Started from a visit, the process must not keep the visit's terminal open.
+  ( [[ -n $_cljsh_tty ]] && exec {_cljsh_tty}>&-
+    builtin cd -q -- $_cljsh_runtime &&
       exec clojure -Sdeps "{:deps {cljsh/cljsh {:local/root \"$CLJSH_HOME\"}}}" -J${^opts} \
         -M -m cljsh.server --socket $_cljsh_sock --shell-pid $$ \
         --history $history --rc ${CLJSH_RC:-$HOME/.cljshrc}
@@ -99,6 +120,7 @@ _cljsh_ensure_server() {
   local keys_fd=$1 chunk
   local -A ready
   _cljsh_paths
+  _cljsh_runtime_ok || return 1
   # A subshell may have started a process since this shell last saw one.
   if ! _cljsh_alive && [[ -r $_cljsh_pidfile ]]; then
     local saved
@@ -110,34 +132,37 @@ _cljsh_ensure_server() {
     # Alive, with a socket that refuses connections: not something to wait for.
     if [[ -S $_cljsh_sock ]]; then
       kill $_cljsh_pid 2>/dev/null
-      _cljsh_launch
+      _cljsh_launch || return 1
     fi
   else
-    _cljsh_launch
+    _cljsh_launch || return 1
   fi
-  local tty notice=0
-  { exec {tty}>/dev/tty } 2>/dev/null && { print -rn -u $tty -- 'cljsh: starting Clojure…'; notice=1 }
-  local -F deadline=$(( EPOCHREALTIME + ${CLJSH_START_TIMEOUT:-30} ))
-  local ok=1
-  while (( EPOCHREALTIME < deadline )); do
-    if _cljsh_accepts; then ok=0; break; fi
-    _cljsh_alive || break
-    if [[ -z $keys_fd ]]; then
-      zselect -t 10 2>/dev/null
-    elif zselect -t 10 -A ready -r $keys_fd 2>/dev/null; then
-      # At end of file or on an error, stop watching the terminal.
-      if ! sysread -s 4096 -i $keys_fd chunk; then
-        keys_fd=
-      elif [[ $chunk == *$'\x03'* ]]; then
-        ok=130
-        break
-      else
-        _cljsh_early_keys+=$chunk
+  local tty= notice=0 ok=1
+  # The always block also runs when Ctrl-C interrupts the wait (cljsh-eval).
+  {
+    { exec {tty}>/dev/tty } 2>/dev/null && { print -rn -u $tty -- 'cljsh: starting Clojure…'; notice=1 }
+    local -F deadline=$(( EPOCHREALTIME + ${CLJSH_START_TIMEOUT:-30} ))
+    while (( EPOCHREALTIME < deadline )); do
+      if _cljsh_accepts; then ok=0; break; fi
+      _cljsh_alive || break
+      if [[ -z $keys_fd ]]; then
+        zselect -t 10 2>/dev/null
+      elif zselect -t 10 -A ready -r $keys_fd 2>/dev/null; then
+        # At end of file or on an error, stop watching the terminal.
+        if ! sysread -s 4096 -i $keys_fd chunk; then
+          keys_fd=
+        elif [[ $chunk == *$'\x03'* ]]; then
+          ok=130
+          break
+        else
+          _cljsh_early_keys+=$chunk
+        fi
       fi
-    fi
-  done
-  (( notice )) && print -rn -u $tty -- $'\r\e[K'
-  [[ -n $tty ]] && exec {tty}>&-
+    done
+  } always {
+    (( notice )) && print -rn -u $tty -- $'\r\e[K'
+    [[ -n $tty ]] && exec {tty}>&-
+  }
   if (( ok == 1 )); then
     _cljsh_alive && kill $_cljsh_pid 2>/dev/null
     _cljsh_tell "cljsh: Clojure did not start (see $_cljsh_log)."
@@ -162,7 +187,10 @@ _cljsh_stop_server() {
   for pid in ${(u)=${:-$_cljsh_pid $saved}}; do
     _cljsh_is_server $pid && kill $pid 2>/dev/null
   done
-  rm -f -- $_cljsh_sock $_cljsh_pidfile $_cljsh_log
+  # No rm at all (one fork per shell exit) when cljsh was never used.
+  local -a files=($_cljsh_sock $_cljsh_pidfile $_cljsh_log)
+  files=(${^files}(N))
+  (( $#files )) && rm -f -- $files
   _cljsh_pid=
 }
 
@@ -410,15 +438,19 @@ _cljsh_converse() {
 
 # ---------------------------------------------------------------- the ( key
 
-# ( on an empty top-level prompt starts a visit; anywhere else it is a (.
+# ( on an empty top-level prompt starts a visit; anywhere else it is a (,
+# inserted by whatever self-insert is (oh-my-zsh's url-quote-magic, say).
 # The visit itself happens outside the line editor: this accepts the empty
-# line and _cljsh_precmd does the rest before the next prompt is drawn.
+# line and _cljsh_precmd does the rest before the next prompt is drawn. Not in
+# a recursive edit (read-from-minibuffer), whose buffer starts empty too.
 _cljsh_paren() {
-  if [[ -z $BUFFER && -z $PREBUFFER && $CONTEXT == start ]]; then
+  if [[ -z $BUFFER && -z $PREBUFFER && $CONTEXT == start ]] && (( ! ZLE_RECURSIVE )); then
     typeset -g _cljsh_pending=1
+    # In case something has reset precmd_functions since the plugin was loaded.
+    _cljsh_put_hook_first
     zle .accept-line
   else
-    zle .self-insert
+    zle self-insert
   fi
 }
 
@@ -520,11 +552,21 @@ _cljsh_put_hook_first
 zle -N cljsh-paren _cljsh_paren
 bindkey -M emacs '(' cljsh-paren
 bindkey -M viins '(' cljsh-paren
+# During Ctrl-R, ( is part of what is searched for.
+bindkey -M isearch '(' self-insert
 if (( ! ${+_cljsh_loaded} )); then
-  # First load in this shell: a pid file for this shell's pid is a former shell's.
+  # First load in this shell. A pid file for this shell's pid is a former
+  # shell's: one this process ran before `exec zsh` (omz reload), whose server
+  # is then adopted with its definitions, or one long gone.
   typeset -g _cljsh_loaded=1
   _cljsh_paths
-  rm -f -- $_cljsh_pidfile
+  if [[ -r $_cljsh_pidfile ]]; then
+    read -r _cljsh_pid <$_cljsh_pidfile
+    if ! _cljsh_is_own_server $_cljsh_pid; then
+      _cljsh_pid=
+      rm -f -- $_cljsh_pidfile
+    fi
+  fi
 fi
 if [[ $CLJSH_PREWARM == 1 ]] && ! _cljsh_alive; then
   _cljsh_launch
