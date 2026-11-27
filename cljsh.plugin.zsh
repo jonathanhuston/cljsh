@@ -16,8 +16,9 @@ typeset -g _cljsh_pid _cljsh_sock
 # ---------------------------------------------------------------- messages
 
 # Print a line on the terminal (stderr when there is none), never on stdout.
+# Line ends are written as CR LF, so the line also shows right in raw mode.
 _cljsh_tell() {
-  { print -r -- "$1" >/dev/tty } 2>/dev/null || print -ru2 -- "$1"
+  { print -rn -- "${1//$'\n'/$'\r\n'}"$'\r\n' >/dev/tty } 2>/dev/null || print -ru2 -- "$1"
 }
 
 # The message starts on a fresh line if output left the cursor mid-line
@@ -179,6 +180,10 @@ _cljsh_context() {
 }
 
 # Run a shell command with the options the user had when cljsh was called.
+# Ctrl-C ends the whole command, as at a prompt, and sets _cljsh_interrupted.
+# (The caller must leave SIGINT to zsh, with no trap.) Returning from the
+# always block keeps the interrupt from also breaking the caller's loops; the
+# status it returns is not reliable then, hence the flag.
 _cljsh_run_user_command() {
   setopt localoptions
   if (( ${+_cljsh_user_options} )); then
@@ -189,7 +194,15 @@ _cljsh_run_user_command() {
         options[$_cljsh_o]=$_cljsh_user_options[$_cljsh_o]
     done 2>/dev/null
   fi
-  eval "$1"
+  {
+    eval "$1"
+  } always {
+    if (( TRY_BLOCK_INTERRUPT > 0 )); then
+      TRY_BLOCK_INTERRUPT=0
+      _cljsh_interrupted=1
+      return 130
+    fi
+  }
 }
 
 # Carry out a shell request and send its R frame on $_cljsh_conn.
@@ -197,7 +210,10 @@ _cljsh_handle_request() {
   emulate -L zsh
   setopt localoptions no_multibyte
   local _cljsh_id=$1 _cljsh_rmode=$2 _cljsh_command=$3 _cljsh_out= _cljsh_tmp _cljsh_tfd
-  local -i _cljsh_status
+  local -i _cljsh_status _cljsh_interrupted=0
+  # zsh's own SIGINT handling while the command runs, whatever trap the
+  # caller set (a visit sets one); local traps put that back on return.
+  trap - INT
   case $_cljsh_rmode in
     c)
       _cljsh_tmp=$_cljsh_runtime/$$.$sysparams[pid].out
@@ -219,18 +235,42 @@ _cljsh_handle_request() {
       _cljsh_status=$?
       ;;
   esac
+  (( _cljsh_interrupted )) && _cljsh_status=130
   _cljsh_send_frame $_cljsh_conn "R $_cljsh_id $_cljsh_status" "$_cljsh_out" 2>/dev/null
 }
 
 # The frame loop of one connection, in mode `eval` (output to fds 1 and 2) or
 # `visit` (output to the terminal). Returns the D status, or 2 after saying
 # contact was lost.
+#
+# A visit also relays keys from the raw terminal ($_cljsh_tty, whose normal
+# settings are $_cljsh_saved) as I frames and window size changes as W frames,
+# and gives shell requests the normal terminal. It leaves the cursor at the
+# start of a line.
 _cljsh_converse() {
   emulate -L zsh
   setopt localoptions no_multibyte
-  local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to _cljsh_midline=0
+  local _cljsh_conn=$1 _cljsh_cmode=$2 _cljsh_to _cljsh_midline=0 _cljsh_keys
+  local -i _cljsh_winched=0
   local -a _cljsh_fields
+  local -A _cljsh_ready
+  [[ $_cljsh_cmode == visit ]] && trap '_cljsh_winched=1' WINCH
   while true; do
+    if [[ $_cljsh_cmode == visit ]]; then
+      if (( _cljsh_winched )); then
+        _cljsh_winched=0
+        print -rn -u $_cljsh_conn -- "W $LINES $COLUMNS"$'\n' 2>/dev/null
+      fi
+      # Interrupted by a signal (WINCH) or nothing ready: look again.
+      zselect -A _cljsh_ready -r $_cljsh_tty $_cljsh_conn 2>/dev/null || continue
+      if (( ${+_cljsh_ready[$_cljsh_tty]} )) && sysread -s 4096 -i $_cljsh_tty _cljsh_keys; then
+        if ! _cljsh_send_frame $_cljsh_conn I "$_cljsh_keys" 2>/dev/null; then
+          _cljsh_lost_contact
+          return 2
+        fi
+      fi
+      (( ${+_cljsh_ready[$_cljsh_conn]} )) || continue
+    fi
     if ! IFS=' ' read -r -u $_cljsh_conn -A _cljsh_fields; then
       _cljsh_lost_contact
       return 2
@@ -246,9 +286,20 @@ _cljsh_converse() {
         ;;
       X)
         _cljsh_read_bytes $_cljsh_conn $_cljsh_fields[4] || { _cljsh_lost_contact; return 2 }
-        _cljsh_handle_request $_cljsh_fields[2] $_cljsh_fields[3] "$REPLY"
+        if [[ $_cljsh_cmode == visit ]]; then
+          # The command gets the terminal as it was before the visit.
+          stty $_cljsh_saved <&$_cljsh_tty 2>/dev/null
+          {
+            _cljsh_handle_request $_cljsh_fields[2] $_cljsh_fields[3] "$REPLY" <&$_cljsh_tty
+          } always {
+            stty raw -echo <&$_cljsh_tty 2>/dev/null
+          }
+        else
+          _cljsh_handle_request $_cljsh_fields[2] $_cljsh_fields[3] "$REPLY"
+        fi
         ;;
       D)
+        [[ $_cljsh_cmode == visit ]] && (( _cljsh_midline )) && print -rn -u $_cljsh_tty -- $'\r\n'
         return $_cljsh_fields[2]
         ;;
       *)
@@ -257,6 +308,69 @@ _cljsh_converse() {
         ;;
     esac
   done
+}
+
+# ---------------------------------------------------------------- the ( key
+
+# ( on an empty top-level prompt starts a visit; anywhere else it is a (.
+# The visit itself happens outside the line editor: this accepts the empty
+# line and _cljsh_precmd does the rest before the next prompt is drawn.
+_cljsh_paren() {
+  if [[ -z $BUFFER && -z $PREBUFFER && $CONTEXT == start ]]; then
+    typeset -g _cljsh_pending=1
+    zle .accept-line
+  else
+    zle .self-insert
+  fi
+}
+
+# First in precmd_functions, so the hooks after it (a prompt theme's) see the
+# directory and environment the visit left. Keeps $? for them and the prompt.
+_cljsh_precmd() {
+  local -i _cljsh_status=$?
+  [[ $precmd_functions[1] == _cljsh_precmd ]] ||
+    precmd_functions=(_cljsh_precmd ${precmd_functions:#_cljsh_precmd})
+  if (( ${_cljsh_pending:-0} )); then
+    _cljsh_pending=0
+    _cljsh_visit
+  fi
+  return _cljsh_status
+}
+
+# One line of Clojure on this terminal: relay keys and output in raw mode until
+# the server says it is done, then put the terminal back as it was.
+_cljsh_visit() {
+  local -A _cljsh_user_options
+  _cljsh_user_options=("${(@kv)options}")
+  emulate -L zsh
+  setopt localoptions no_multibyte
+  local _cljsh_tty _cljsh_saved _cljsh_conn
+  { exec {_cljsh_tty}<>/dev/tty } 2>/dev/null || return 1
+  # A handler, not ignore, which commands would inherit: Ctrl-C while a shell
+  # request runs ends that command (see _cljsh_handle_request), never the visit.
+  trap ':' INT
+  {
+    _cljsh_saved=$(stty -g <&$_cljsh_tty 2>/dev/null) || return 1
+    # Raw before any wait for the process, so keys typed meanwhile queue up
+    # unechoed for the editor.
+    stty raw -echo <&$_cljsh_tty 2>/dev/null
+    _cljsh_ensure_server || return 1
+    if ! zsocket $_cljsh_sock 2>/dev/null; then
+      _cljsh_lost_contact
+      return 2
+    fi
+    _cljsh_conn=$REPLY
+    _cljsh_context
+    if ! _cljsh_send_frame $_cljsh_conn "V $LINES $COLUMNS" "$REPLY" 2>/dev/null; then
+      _cljsh_lost_contact
+      return 2
+    fi
+    _cljsh_converse $_cljsh_conn visit
+  } always {
+    [[ -n $_cljsh_conn ]] && exec {_cljsh_conn}>&-
+    [[ -n $_cljsh_saved ]] && stty $_cljsh_saved <&$_cljsh_tty 2>/dev/null
+    exec {_cljsh_tty}>&-
+  }
 }
 
 # ---------------------------------------------------------------- cljsh-eval
@@ -289,6 +403,10 @@ cljsh-eval() {
 }
 
 add-zsh-hook zshexit _cljsh_zshexit
+precmd_functions=(_cljsh_precmd ${precmd_functions:#_cljsh_precmd})
+zle -N cljsh-paren _cljsh_paren
+bindkey -M emacs '(' cljsh-paren
+bindkey -M viins '(' cljsh-paren
 if (( ! ${+_cljsh_loaded} )); then
   # First load in this shell: a pid file for this shell's pid is a former shell's.
   typeset -g _cljsh_loaded=1
