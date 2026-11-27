@@ -137,6 +137,11 @@ class Screen:
         return "\n".join(self.lines())
 
 
+def zsh_quote(s):
+    """s as one single-quoted zsh word."""
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
 def wait_until(pred, timeout):
     """Poll pred until it returns something truthy (returned); raise after timeout seconds."""
     end = time.monotonic() + timeout
@@ -194,9 +199,10 @@ class ZshSession:
     mode "bare1": zsh -f -i with PS1='ZSH> '; "bare2": PS1=$'TOPLINE\\nZSH> ';
     "real": zsh -i with the user's own configuration (a powerlevel10k prompt
     whose second line starts with "❯", maybe with a right prompt after it). Its
-    startup files are read through a ZDOTDIR in the temp dir that sources the
-    user's own, so the history file (which macOS's /etc/zshrc puts in ZDOTDIR)
-    is the temp dir's and the user's history is left alone. XDG_STATE_HOME,
+    startup files are read through a ZDOTDIR in the temp dir whose .zshenv and
+    .zshrc source the user's own and then point HISTFILE into the temp dir, so
+    the user's history is left alone; user_histfile() is the HISTFILE the
+    user's configuration chose. XDG_STATE_HOME,
     XDG_RUNTIME_DIR, TMPDIR and CLJSH_RC (which does not exist) point into a
     temp dir; env adds or overrides variables."""
 
@@ -217,9 +223,20 @@ class ZshSession:
         if mode == "real":
             zdot = os.path.join(self.dir, "zdot")
             os.mkdir(zdot)
-            for name in (".zshenv", ".zshrc"):
-                with open(os.path.join(zdot, name), "w") as f:
-                    f.write(f'[[ -r ~/{name} ]] && source ~/{name}\n')
+            # The user's startup files are read from where zsh would look for
+            # them: their own ZDOTDIR if they had one (or their .zshenv sets
+            # one), else $HOME.
+            user_zdot = child_env.get("ZDOTDIR")
+            with open(os.path.join(zdot, ".zshenv"), "w") as f:
+                f.write((f"ZDOTDIR={zsh_quote(user_zdot)}\n" if user_zdot else "unset ZDOTDIR\n")
+                        + '[[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv\n'
+                        + 'typeset -g _cljsh_e2e_zdotdir=${ZDOTDIR:-$HOME}\n'
+                        + f"ZDOTDIR={zsh_quote(zdot)}\n")
+            with open(os.path.join(zdot, ".zshrc"), "w") as f:
+                f.write('[[ -r $_cljsh_e2e_zdotdir/.zshrc ]] && source $_cljsh_e2e_zdotdir/.zshrc\n'
+                        f"print -rl -- \"$HISTFILE\" $_cljsh_e2e_zdotdir >{zsh_quote(self._user_histfile_record())}\n"
+                        f"HISTFILE={zsh_quote(os.path.join(zdot, '.zsh_history'))}\n"
+                        "SAVEHIST=1000\n")
             child_env["ZDOTDIR"] = zdot
         for k in ("CLJSH_PREWARM", "CLJSH_JVM_OPTS", "CLJSH_START_TIMEOUT"):
             child_env.pop(k, None)
@@ -260,6 +277,19 @@ class ZshSession:
         except BaseException:
             self.close()
             raise
+
+    def _user_histfile_record(self):
+        return os.path.join(self.dir, "user_histfile")
+
+    def user_histfile(self):
+        """Real mode: the HISTFILE the user's own shell would use. That is what
+        their configuration set, or else /etc/zshrc's default, which is in the
+        user's ZDOTDIR or $HOME (here it named the temp ZDOTDIR's file)."""
+        with open(self._user_histfile_record()) as f:
+            histfile, user_zdot = f.read().split("\n")[:2]
+        if histfile == os.path.join(self.dir, "zdot", ".zsh_history"):
+            return os.path.join(user_zdot, ".zsh_history")
+        return histfile
 
     # ------------------------------------------------------------ pty I/O
 

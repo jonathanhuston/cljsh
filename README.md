@@ -75,5 +75,5 @@ listening yet). The classpath is cljsh's plus your `~/.clojure/deps.edn`. Histor
     clojure -M:test
     CLJSH_E2E_REAL=1 python3 -m unittest discover -s test/e2e -v
 
-The end-to-end tests drive zsh in a pseudo-terminal with bare prompts; `CLJSH_E2E_REAL=1`
-adds a run with your own `~/.zshrc`, which leaves your zsh history alone.
+The end-to-end tests drive zsh in a pseudo-terminal. `CLJSH_E2E_REAL=1` adds a run with your
+own startup files, which write their usual caches; only your zsh history is kept apart.

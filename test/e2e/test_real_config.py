@@ -25,6 +25,15 @@ def tearDownModule():
         raise AssertionError(f"cljsh.server processes still alive at teardown (killed): {left}")
 
 
+def history_state(path):
+    """Size and modification time of a file, or None when there is none."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return (st.st_size, st.st_mtime_ns)
+
+
 def line(text):
     """A regex for text alone on a rendered line."""
     return r"(?m)^" + re.escape(text) + r"$"
@@ -36,8 +45,16 @@ class RealConfigTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        # The user's history file, as macOS's /etc/zshrc names it; the session
+        # reports the one the user's configuration actually chose, and the two
+        # must agree for this check to stand.
+        cls.histfile = os.path.join(os.environ.get("ZDOTDIR") or os.path.expanduser("~"), ".zsh_history")
+        cls.history_before = history_state(cls.histfile)
         cls.z = ZshSession("real")
         try:
+            if cls.z.user_histfile() != cls.histfile:
+                raise AssertionError(f"the configuration's HISTFILE is {cls.z.user_histfile()!r}, "
+                                     f"not {cls.histfile!r}: update this module's history check")
             form_slow(cls.z, "+ 0 0)", "=> ")
             cls.z.wait_for_match(r"(?m)^0$")
             cls.z.wait_for_prompt()
@@ -48,6 +65,8 @@ class RealConfigTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.z.close()
+        if history_state(cls.histfile) != cls.history_before:
+            raise AssertionError(f"the user's history file {cls.histfile} changed during the tests")
 
     def setUp(self):
         self.z.clear()
