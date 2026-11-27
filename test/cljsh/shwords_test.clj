@@ -12,7 +12,11 @@
   (is (= "echo 'a b' 'c'\\''d'" (cmd '(echo ["a b" "c'd"]))))
   (is (= "echo ''" (cmd '(echo (str)))))
   (is (= "echo " (cmd '(echo (seq [])))))
-  (is (= "false && true" (cmd '(false && true)))))
+  (is (= "false && true" (cmd '(false && true))))
+  (is (= "echo 'a'" (cmd '(echo #{"a"}))))
+  (is (= "echo '{:a 1}'" (cmd '(echo {:a 1}))))
+  (is (thrown-with-msg? IllegalArgumentException #"sh: unsupported argument"
+                        (sw/command-form (list 'echo #"re")))))
 
 (deftest quoting
   (is (= "'it'\\''s'" (sw/quote-word "it's")))

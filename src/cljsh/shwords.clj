@@ -17,23 +17,23 @@
     (or (sequential? v) (set? v)) (str/join " " (map #(quote-word (str %)) v))
     :else (quote-word (str v))))
 
-(defn- literal-text
-  "Text for a literal argument, or nil when the argument is code."
+(defn- part-form
+  "The form for one argument: literal text, or a quote-value call on code."
   [arg]
   (cond
     (nil? arg) "nil"
     (or (symbol? arg) (keyword? arg) (number? arg)
         (boolean? arg) (char? arg)) (str arg)
-    (string? arg) arg))
+    (string? arg) arg
+    (or (seq? arg) (vector? arg) (map? arg) (set? arg)) `(quote-value ~arg)
+    :else (throw (IllegalArgumentException.
+                  (str "sh: unsupported argument " (pr-str arg))))))
 
 (defn command-form
   "A form that evaluates to the command string for args. Symbols, keywords,
   numbers, booleans, characters and nil are literal text; strings pass through
-  as written; lists and vectors are evaluated and quoted with quote-value.
-  Parts are joined by single spaces."
+  as written; lists, vectors, maps and sets are evaluated and quoted with
+  quote-value. Anything else throws IllegalArgumentException. Parts are joined
+  by single spaces."
   [args]
-  (let [part (fn [arg]
-               (if (or (seq? arg) (vector? arg))
-                 `(quote-value ~arg)
-                 (literal-text arg)))]
-    `(str/join " " [~@(map part args)])))
+  `(str/join " " [~@(map part-form args)]))
