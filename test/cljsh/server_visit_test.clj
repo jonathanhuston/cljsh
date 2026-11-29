@@ -1,5 +1,6 @@
 (ns cljsh.server-visit-test
-  (:require [clojure.test :refer [deftest is use-fixtures]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is use-fixtures]]
             [cljsh.native :as native]
             [cljsh.shell :as shell]
             [cljsh.test-client :as tc]))
@@ -84,6 +85,12 @@
   "Well over 64 KB of keys typed during an evaluation that does not read them."
   (repeat 32 [(str (apply str (repeat 4095 \a)) "\r") nil]))
 
+(defn- without-typed-ahead
+  "The text of a visit without the echo of typed-ahead, which the terminal may
+  interleave with the evaluation's output character by character."
+  [r]
+  (str/replace (str (:text r)) "a" ""))
+
 (deftest typed-ahead-input-never-blocks-the-connection
   (tc/with-server [sock {}]
     ;; Ctrl-C still interrupts, promptly, with one report.
@@ -95,7 +102,7 @@
       (is (map? r) "the visit ended")
       (is (< (- (System/currentTimeMillis) t0) 10000))
       (is (= 1 (:status r)))
-      (is (= 1 (count (re-seq #"Interrupted\." (str (:text r)))))))
+      (is (= 1 (count (re-seq #"Interrupted\." (without-typed-ahead r))))))
     ;; A shell request's result still arrives while those keys are unread.
     (let [r (within 15000 #(tc/run-visit sock (concat [["do (Thread/sleep 1500) (sh-str echo r-ok))" nil]
                                                         [enter #"r-ok\)\)\n"]]
@@ -104,7 +111,7 @@
                                           {:on-request (fn [_ _] {:out "r-ok\n"})}))]
       (is (map? r) "the visit ended")
       (is (= 0 (:status r)))
-      (is (re-find #"\"r-ok\"" (str (:text r)))))
+      (is (re-find #"\"r-ok\"" (without-typed-ahead r))))
     (is (re-find #"(?m)^3$" (str (within 10000 #(:text (tc/run-visit sock [["+ 1 2)" nil] [enter nil]] {}))))))))
 
 (deftest history-size-resize-and-big-output
