@@ -127,4 +127,8 @@
     ;; a typed-ahead Ctrl-C ends the visit without evaluating
     (let [r (tc/run-visit sock [[(str ctrl-c "+ 1 2)\r") nil]] {:wait-for-prompt? false})]
       (is (= 0 (:status r)))
-      (is (not (re-find #"(?m)^3$" (:text r)))))))
+      (is (not (re-find #"(?m)^3$" (:text r)))))
+    ;; one typed after the line, with it, interrupts its evaluation
+    (let [r (tc/run-visit sock [[(str "Thread/sleep 60000)\r" ctrl-c) #"Interrupted\."]] {:wait-for-prompt? false})]
+      (is (= 1 (:status r)))
+      (is (= 1 (count (re-seq #"Interrupted\." (:text r))))))))

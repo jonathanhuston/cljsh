@@ -311,16 +311,16 @@
                       (when (seq s)
                         (show! (str held-marker s (when-not (str/ends-with? s "\n") "\n")))))
         sink (output/sink held show!)
-        cancelled (atom false)
         {:keys [interrupt! fired? disarm!]} (interrupt-guard)]
     (reset! channel
             (shell/make-channel
              (fn [id mode ^String cmd]
                (.flush tw)
                (send! "X" [id mode] (.getBytes cmd "UTF-8")))))
-    ;; Ctrl-C before the editor is drawn cancels the visit; rebel-readline
-    ;; handles INT itself while editing; during the evaluation it interrupts.
-    (.handle term Terminal$Signal/INT (reify Terminal$SignalHandler (handle [_ _] (reset! cancelled true))))
+    ;; Until the line is accepted Ctrl-C is a key, and leaves the editor
+    ;; (even when typed before it is drawn); after that it interrupts the
+    ;; evaluation, as INT from the terminal or from the frame reader.
+    (.handle term Terminal$Signal/INT (reify Terminal$SignalHandler (handle [_ _] (interrupt!))))
     (frame-reader in
                   (fn [{:keys [type fields payload]}]
                     (case type
@@ -346,18 +346,21 @@
                    (binding [*out* tw *err* tw] (shell/set-context! ctx))
                    (show-held!)
                    (let [line (terminal/read-form-line! term {:ns (session/current-ns session)
-                                                              :history-file history
-                                                              :cancelled? #(deref cancelled)})]
+                                                              :history-file history})]
                      (show-held!)
                      (if-not line
                        :ok
-                       (let [w (:writer sink)]
-                         (.handle term Terminal$Signal/INT
-                                  (reify Terminal$SignalHandler (handle [_ _] (interrupt!))))
+                       (let [w (:writer sink)
+                             ;; A Ctrl-C typed after the line, but read as a key,
+                             ;; interrupts too, and drops the keys typed before it.
+                             typed (terminal/take-typed-ahead! term)
+                             ctrl-c (str/last-index-of typed (char 3))
+                             typed (if ctrl-c (subs typed (inc ctrl-c)) typed)]
+                         (when ctrl-c (interrupt!))
                          (reset! evaluating true)
                          ((:set-live! sink) true)
                          (binding [shell/*channel* @channel
-                                   *in* (LineNumberingPushbackReader. (.reader term))]
+                                   *in* (LineNumberingPushbackReader. (terminal/input-reader term typed))]
                            (session/eval-string! session line
                                                  {:out w :err w :persist? true
                                                   :interrupt-requested? fired?

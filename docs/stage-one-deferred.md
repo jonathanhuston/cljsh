@@ -42,9 +42,11 @@ not listed. Saved from the build ledger before it was deleted.
   realistic trigger (stdout pollution of `(cd …)`) was fixed; an unreadable target remains.
 - The value printer re-reads the rebel-readline config and builds a second `LineReader` on
   every evaluating visit.
-- Typed-ahead Ctrl-C: a cancel flag is checked once before JLine installs its interrupt
-  handler, and there is a microsecond window between accepting a line and starting its
-  evaluation where Ctrl-C is ignored. The final fix wave changed this path; not re-examined.
+- Typed-ahead Ctrl-C: fixed in stage two (Ctrl-C is a key while editing, so it is read in
+  order with the keys around it). Left: a Ctrl-C typed just after Enter that the terminal's
+  input pump has classed as a key but not yet stored when the server takes the keys typed
+  after the line is read by the evaluation as `\u0003` instead of interrupting it (a
+  window of a few instructions on the pump thread).
 - The typed-ahead queue is bounded by chunk count (256, roughly 1 MB), not by bytes.
 - Leaving a line without evaluating it leaves the edited text on screen.
 
