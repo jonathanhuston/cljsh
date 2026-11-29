@@ -257,6 +257,23 @@ _cljsh_context() {
   done
 }
 
+# The value of the variable NAME for Clojure's getvar: status 1 and nothing
+# when it is unset; otherwise its type as $parameters gives it, a NUL, then
+# each value and a NUL (one for a scalar or number, the elements of an array,
+# alternating keys and values of an association).
+_cljsh_getvar() {
+  emulate -L zsh
+  local _cljsh_n=$1 _cljsh_type _cljsh_v
+  _cljsh_type=${parameters[$_cljsh_n]-}
+  [[ -n $_cljsh_type && $_cljsh_type != *unset* ]] || return 1
+  printf '%s\0' $_cljsh_type
+  case $_cljsh_type in
+    association*) for _cljsh_v in "${(@Pkv)_cljsh_n}"; do printf '%s\0' $_cljsh_v; done ;;
+    array*)       for _cljsh_v in "${(@P)_cljsh_n}"; do printf '%s\0' $_cljsh_v; done ;;
+    *)            printf '%s\0' "${(P)_cljsh_n}" ;;
+  esac
+}
+
 # Run a shell command with the options the user had when cljsh was called.
 # Ctrl-C ends the whole command, as at a prompt, and sets _cljsh_interrupted.
 # (The caller must leave SIGINT to zsh, with no trap.) Returning from the

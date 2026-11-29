@@ -156,3 +156,33 @@
       (is (= 1 (:status r)))
       (is (re-find #"Read timed out" (:err r)))
       (is (not (re-find #"Interrupted\." (:err r)))))))
+
+(defn- shell-vars [vars]
+  (fn [_mode cmd]
+    (if-let [[_ n] (re-matches #"_cljsh_getvar (\w+)" cmd)]
+      (if-let [o (vars n)] {:status 0 :out o} {:status 1})
+      {:status 0 :out ""})))
+
+(deftest dollar-names-read-shell-variables
+  (tc/with-server [sock {}]
+    (let [vars {"s" "scalar\u0000hello world\u0000"     "e" "scalar-export\u0000\u0000"
+                "i" "integer\u000042\u0000"              "f" "float\u00001.5\u0000"
+                "a" "array\u0000a\u0000\u0000b c\u0000"  "none" "array\u0000"
+                "m" "association\u0000k1\u0000v1\u0000k2\u0000v2\u0000"}
+          out #(:out (tc/run-eval sock % {:on-request (shell-vars vars)}))]
+      (is (= "\"hello world\"\n" (out "$s")))
+      (is (= "\"\"\n" (out "$e")))
+      (is (= "43\n" (out "(inc $i)")))
+      (is (= "1.5\n" (out "$f")))
+      (is (= "[\"a\" \"\" \"b c\"]\n" (out "$a")))
+      (is (= "[]\n" (out "$none")))
+      (is (= "{\"k1\" \"v1\", \"k2\" \"v2\"}\n" (out "$m")))
+      (is (= "\"vi\"\n" (out "(or $unset \"vi\")")))
+      (is (= "[\"hello world\" \"hello world\"]\n" (out "[(getvar \"s\") (getvar 's)]"))))
+    (let [r (tc/run-eval sock "(+ (count $s) (count $s))" {:on-request (shell-vars {"s" "scalar\u0000ab\u0000"})})]
+      (is (= "4\n" (:out r)))
+      (is (= [["c" "_cljsh_getvar s"]] (:requests r))))                           ; read once per top-level form
+    (let [r (tc/run-eval sock "(sh-str echo $s)" {:on-request (shell-vars {})})]
+      (is (= [["c" "echo $s"]] (:requests r))))                                    ; left for zsh
+    (let [r (tc/run-eval sock "(getvar \"a;b\")" {:on-request (shell-vars {})})]
+      (is (= 1 (:status r))) (is (= [] (:requests r))))))

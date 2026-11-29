@@ -66,6 +66,31 @@
   ([] (shell/env))
   ([k] (get (shell/env) (name k))))
 
+(defn- decode-var
+  "A parameter record: the type, a NUL, then each value and a NUL."
+  [^String record]
+  (let [[type-word & vals] (butlast (str/split record #"\u0000" -1))
+        kind (first (str/split type-word #"-"))
+        number (fn [parse] (fn [^String s] (or (try (parse s) (catch Exception _ nil)) s)))]
+    (case kind
+      "scalar" (first vals)
+      "integer" ((number parse-long) (first vals))
+      "float" ((number parse-double) (first vals))
+      "array" (vec vals)
+      "association" (into {} (map vec (partition 2 vals)))
+      (first vals))))
+
+(defn getvar
+  "The value of the zsh variable name (a string, symbol or keyword): a
+  string, number, vector (an array) or map (an association); nil when unset."
+  [name']
+  (let [n (name name')]
+    (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" n)
+      (throw (IllegalArgumentException. (str "Not a zsh variable name: " (pr-str n)))))
+    (let [r (shell/request! :capture (str "_cljsh_getvar " n))]
+      (when (zero? (:status r))
+        (decode-var (decode r))))))
+
 (defn path
   "A java.nio Path for the parts, resolved against the shell's directory."
   [& parts]
