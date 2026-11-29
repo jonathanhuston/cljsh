@@ -240,7 +240,8 @@
   "Serve an E (style :repl) or A (style :args) connection whose first frame
   has been read. In :args style nothing is printed to fd 1 during the
   evaluation: the last value, encoded as arguments, is written there when the
-  evaluation succeeds, and everything the code prints goes to fd 2."
+  evaluation succeeds (encoded as each form is evaluated, so an error while
+  encoding is an ordinary evaluation error), and everything the code prints goes to fd 2."
   [{:keys [session held exit-fn]} style ^InputStream in ^OutputStream out payload]
   (let [{:keys [code] :as ctx} (protocol/decode-eval-payload payload)
         channel (atom nil)
@@ -251,7 +252,7 @@
         err-sink (sink-to 2)
         out-w (:writer out-sink)
         err-w (:writer err-sink)
-        last-value (atom nil)
+        last-value (atom "")                 ; the last value, encoded (:args style)
         {:keys [interrupt! fired? disarm!]} (interrupt-guard)]
     (reset! channel
             (shell/make-channel
@@ -276,17 +277,12 @@
                                             :err err-w :persist? false
                                             :interrupt-requested? fired?
                                             :print-value (if (= :args style)
-                                                           #(reset! last-value %)
+                                                           #(reset! last-value (args/encode %))
                                                            (fn [v] (.write ^Writer out-w (pr-str v))
                                                              (.write ^Writer out-w "\n")))}))
                    (finally (disarm!) (deliver finished true)))
-          status (if (and (= :args style) (= :ok status))
-                   (try (.write ^Writer out-w (args/encode @last-value))
-                        status
-                        (catch IllegalArgumentException e
-                          (.write ^Writer err-w (str (ex-message e) "\n"))
-                          :error))
-                   status)]
+          _ (when (and (= :args style) (= :ok status))
+              (.write ^Writer out-w ^String @last-value))]
       ((:set-live! out-sink) false)
       ((:set-live! err-sink) false)
       (shell/close-channel! @channel)

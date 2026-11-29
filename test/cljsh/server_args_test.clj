@@ -36,3 +36,9 @@
     (let [r (tc/run-eval sock "(sh-str echo hi)" {:frame "A" :on-request (fn [_ _] {:status 0 :out "hi\n"})})]
       (is (= "xhi\u0000" (:out r)))
       (is (= [["c" "echo hi"]] (:requests r))))))
+
+(deftest errors-while-realising-the-value
+  (tc/with-server [sock {}]
+    (let [r (tc/run-eval sock "(map #(/ 1 %) [1 0])" {:frame "A"})]
+      (is (= 1 (:status r))) (is (= "" (:out r))) (is (re-find #"Divide by zero" (:err r))))
+    (is (= "x3\u0000" (:out (tc/run-eval sock "(+ 1 2)" {:frame "A"}))))))   ; the server is still fine
