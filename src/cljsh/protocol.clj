@@ -7,7 +7,7 @@
   (:require [clojure.string :as str])
   (:import (java.io InputStream OutputStream ByteArrayOutputStream)))
 
-(def payload-types #{"V" "E" "I" "R" "O" "X"})
+(def payload-types #{"V" "E" "A" "I" "R" "O" "X"})
 
 (def ^:private max-header-bytes 256)
 
@@ -16,6 +16,7 @@
   :word for a non-numeric token), and whether a payload follows."
   {"V" {:fields [:int :int] :payload? true}
    "E" {:fields []          :payload? true}
+   "A" {:fields []          :payload? true}
    "I" {:fields []          :payload? true}
    "W" {:fields [:int :int] :payload? false}
    "R" {:fields [:int :int] :payload? true}

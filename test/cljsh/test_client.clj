@@ -51,17 +51,17 @@
   `(call-with-server ~opts (fn [~sock] ~@body)))
 
 (defn run-eval
-  "Send an E frame and play zsh until D. on-request (mode cmd) returns
+  "Send an E (or A, with :frame) frame and play zsh until D. on-request (mode cmd) returns
   {:status n :out \"…\"}."
-  [sock code {:keys [cwd env on-request]
-              :or {cwd (System/getProperty "user.dir") env {} on-request (fn [_ _] {})}}]
+  [sock code {:keys [cwd env on-request frame]
+              :or {cwd (System/getProperty "user.dir") env {} on-request (fn [_ _] {}) frame "E"}}]
   (with-open [ch (SocketChannel/open StandardProtocolFamily/UNIX)]
     (.connect ch (UnixDomainSocketAddress/of ^String sock))
     (let [in (BufferedInputStream. (server/channel-input-stream ch))
           out (BufferedOutputStream. (server/channel-output-stream ch))
           bufs {"1" (ByteArrayOutputStream.) "2" (ByteArrayOutputStream.)}
           text (fn [fd] (.toString ^ByteArrayOutputStream (bufs fd) "UTF-8"))]
-      (protocol/write-frame! out "E" [] (protocol/encode-eval-payload code cwd env))
+      (protocol/write-frame! out frame [] (protocol/encode-eval-payload code cwd env))
       (loop [requests []]
         (let [{:keys [type fields ^bytes payload] :as frame} (protocol/read-frame! in)]
           (case type

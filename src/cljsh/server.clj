@@ -4,6 +4,7 @@
   (:require [clojure.java.io :as io]
             [clojure.main]
             [clojure.string :as str]
+            [cljsh.args :as args]
             [cljsh.core]
             [cljsh.output :as output]
             [cljsh.protocol :as protocol]
@@ -236,8 +237,11 @@
     (shell/deliver-result! channel (parse-long id) (parse-long status) payload)))
 
 (defn- eval-connection!
-  "Serve an E connection whose first frame has been read."
-  [{:keys [session held exit-fn]} ^InputStream in ^OutputStream out payload]
+  "Serve an E (style :repl) or A (style :args) connection whose first frame
+  has been read. In :args style nothing is printed to fd 1 during the
+  evaluation: the last value, encoded as arguments, is written there when the
+  evaluation succeeds, and everything the code prints goes to fd 2."
+  [{:keys [session held exit-fn]} style ^InputStream in ^OutputStream out payload]
   (let [{:keys [code] :as ctx} (protocol/decode-eval-payload payload)
         channel (atom nil)
         finished (promise)
@@ -247,6 +251,7 @@
         err-sink (sink-to 2)
         out-w (:writer out-sink)
         err-w (:writer err-sink)
+        last-value (atom nil)
         {:keys [interrupt! fired? disarm!]} (interrupt-guard)]
     (reset! channel
             (shell/make-channel
@@ -262,14 +267,26 @@
                     (interrupt!)
                     (end-if-abandoned! finished exit-fn)))
     (let [status (try
-                   (binding [shell/*channel* @channel *out* out-w *err* err-w]
+                   (binding [shell/*channel* @channel
+                             *out* (if (= :args style) err-w out-w)
+                             *err* err-w]
                      (shell/set-context! ctx)
                      (session/eval-string! session code
-                                           {:out out-w :err err-w :persist? false
+                                           {:out (if (= :args style) err-w out-w)
+                                            :err err-w :persist? false
                                             :interrupt-requested? fired?
-                                            :print-value (fn [v] (.write ^Writer out-w (pr-str v))
-                                                           (.write ^Writer out-w "\n"))}))
-                   (finally (disarm!) (deliver finished true)))]
+                                            :print-value (if (= :args style)
+                                                           #(reset! last-value %)
+                                                           (fn [v] (.write ^Writer out-w (pr-str v))
+                                                             (.write ^Writer out-w "\n")))}))
+                   (finally (disarm!) (deliver finished true)))
+          status (if (and (= :args style) (= :ok status))
+                   (try (.write ^Writer out-w (args/encode @last-value))
+                        status
+                        (catch IllegalArgumentException e
+                          (.write ^Writer err-w (str (ex-message e) "\n"))
+                          :error))
+                   status)]
       ((:set-live! out-sink) false)
       ((:set-live! err-sink) false)
       (shell/close-channel! @channel)
@@ -372,7 +389,8 @@
           out (BufferedOutputStream. (channel-output-stream ch))
           {:keys [type fields payload]} (protocol/read-frame! in)]
       (case type
-        "E" (eval-connection! state in out payload)
+        "E" (eval-connection! state :repl in out payload)
+        "A" (eval-connection! state :args in out payload)
         "V" (visit-connection! state in out fields payload)
         nil))
     (catch Throwable e (report-unexpected! e))
