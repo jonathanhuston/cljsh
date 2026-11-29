@@ -68,3 +68,20 @@
       (is (= "ab\u0003cd" (terminal/take-typed-ahead! term)))
       (is (= "" (terminal/take-typed-ahead! term)))
       (finally (.close keys) (.close term)))))
+
+(deftest an-interrupt-while-taking-typed-ahead-keys-stays-pending
+  ;; INT for a Ctrl-C interrupts the thread taking the keys: no exception,
+  ;; and the interrupt is left for the evaluation.
+  (let [keys (NonBlockingPumpInputStream. 8192)
+        term (terminal/make-terminal keys (ByteArrayOutputStream.) 24 80 "xterm-256color")]
+    (try
+      (typed-in-full! keys term "ab")
+      (let [[taken interrupted?] (deref (future
+                                          (.interrupt (Thread/currentThread))
+                                          (let [taken (try (terminal/take-typed-ahead! term)
+                                                           (catch Throwable e e))]
+                                            [taken (Thread/interrupted)]))
+                                        5000 ::timeout)]
+        (is (string? taken) (pr-str taken))
+        (is (true? interrupted?)))
+      (finally (.close keys) (.close term)))))

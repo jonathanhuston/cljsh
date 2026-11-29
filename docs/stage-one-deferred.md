@@ -43,10 +43,17 @@ not listed. Saved from the build ledger before it was deleted.
 - The value printer re-reads the rebel-readline config and builds a second `LineReader` on
   every evaluating visit.
 - Typed-ahead Ctrl-C: fixed in stage two (Ctrl-C is a key while editing, so it is read in
-  order with the keys around it). Left: a Ctrl-C typed just after Enter that the terminal's
-  input pump has classed as a key but not yet stored when the server takes the keys typed
-  after the line is read by the evaluation as `\u0003` instead of interrupting it (a
-  window of a few instructions on the pump thread).
+  order with the keys around it). A Ctrl-C after Enter that is seen before the evaluation
+  starts (as a key among the keys taken after the line, or as INT, also while they are
+  being taken) skips the evaluation with one "Interrupted.". Left:
+  - The terminal's input pump reads the `ISIG` flag and then stores the byte. A Ctrl-C it
+    classed as a key just before `ISIG` came back on, but stored only after the server had
+    taken the keys typed after the line, is read by the evaluation as `\u0003` and does not
+    interrupt it. The window is a few instructions on the pump thread.
+  - A Ctrl-C that arrives after that check, before `eval-string!` begins, counts as being
+    during the evaluation: it interrupts the evaluating thread, so a form that never blocks
+    or checks for interrupts still runs to the end, as for any Ctrl-C during a quick
+    evaluation.
 - The typed-ahead queue is bounded by chunk count (256, roughly 1 MB), not by bytes.
 - Leaving a line without evaluating it leaves the edited text on screen.
 

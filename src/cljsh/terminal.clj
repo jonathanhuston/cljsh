@@ -8,7 +8,7 @@
             [rebel-readline.core :as rebel]
             [rebel-readline.jline-api :as api]
             [rebel-readline.tools :as tools])
-  (:import (java.io InputStream OutputStream Reader StringReader)
+  (:import (java.io InputStream InterruptedIOException OutputStream Reader StringReader)
            (java.nio CharBuffer)
            (java.nio.charset StandardCharsets)
            (org.jline.reader EndOfFileException LineReader LineReader$Option
@@ -66,10 +66,11 @@
                 (.callWidget lr LineReader/BACKWARD_DELETE_CHAR))
               true))))
   ;; Ctrl-C also leaves after a prefix key (Esc, Ctrl-X) with which it
-  ;; makes no binding.
+  ;; makes no binding. Other unbound keys do nothing, silently, as they did
+  ;; with no no-match binding (rebel-readline and JLine set none).
   (.put (.getWidgets lr) "cljsh-unbound-keys"
         (reify Widget
-          (apply [_] (if (str/includes? (str (.getLastBinding lr)) (str (char 3))) (leave) false))))
+          (apply [_] (if (str/includes? (str (.getLastBinding lr)) (str (char 3))) (leave) true))))
   (doseq [km-name ["emacs" "viins" "vicmd"]]
     (when-let [km (.get (.getKeyMaps lr) km-name)]
       (.bind km (Reference. "cljsh-leave") (str (char 3)))
@@ -132,13 +133,17 @@
 (defn take-typed-ahead!
   "Call once read-form-line! has returned. The keys that the terminal read
   after the accepted line but before it raised INT for Ctrl-C (a Ctrl-C among
-  them is \\u0003), taken from its input, with CR as NL as it now reads them."
+  them is \\u0003), taken from its input, with CR as NL as it now reads them.
+  If this thread is interrupted (INT for a Ctrl-C that came meanwhile), stops
+  there and leaves the interrupt pending."
   ^String [^Terminal term]
   (let [r (.reader term)
         sb (StringBuilder.)]
-    (loop []
-      (let [c (.read r 1)]                ; -2 when nothing comes within 1 ms
-        (when-not (neg? c) (.append sb (char c)) (recur))))
+    (try
+      (loop []
+        (let [c (.read r 1)]              ; -2 when nothing comes within 1 ms
+          (when-not (neg? c) (.append sb (char c)) (recur))))
+      (catch InterruptedIOException _ (.interrupt (Thread/currentThread))))
     (.replace (str sb) \return \newline)))
 
 (defn input-reader

@@ -359,12 +359,16 @@
                          (when ctrl-c (interrupt!))
                          (reset! evaluating true)
                          ((:set-live! sink) true)
-                         (binding [shell/*channel* @channel
-                                   *in* (LineNumberingPushbackReader. (terminal/input-reader term typed))]
-                           (session/eval-string! session line
-                                                 {:out w :err w :persist? true
-                                                  :interrupt-requested? fired?
-                                                  :print-value (terminal/value-printer term)})))))
+                         (if (fired?)
+                           ;; Ctrl-C between accepting the line and starting it,
+                           ;; as a key or as INT: interrupted before it began.
+                           (do (.write ^Writer w "Interrupted.\n") (.flush ^Writer w) :interrupted)
+                           (binding [shell/*channel* @channel
+                                     *in* (LineNumberingPushbackReader. (terminal/input-reader term typed))]
+                             (session/eval-string! session line
+                                                   {:out w :err w :persist? true
+                                                    :interrupt-requested? fired?
+                                                    :print-value (terminal/value-printer term)}))))))
                    (catch Throwable e
                      ;; The editor itself failed (a bad rebel_readline.edn, say).
                      (report-unexpected! e)

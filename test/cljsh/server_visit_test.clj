@@ -135,7 +135,12 @@
     (let [r (tc/run-visit sock [[(str ctrl-c "+ 1 2)\r") nil]] {:wait-for-prompt? false})]
       (is (= 0 (:status r)))
       (is (not (re-find #"(?m)^3$" (:text r)))))
-    ;; one typed after the line, with it, interrupts its evaluation
+    ;; one typed after the line, with it, interrupts its evaluation (here
+    ;; before it begins, so a quick one is not run either)
+    (let [r (tc/run-visit sock [[(str "+ 1 2)\r" ctrl-c) #"Interrupted\."]] {:wait-for-prompt? false})]
+      (is (= 1 (:status r)))
+      (is (= 1 (count (re-seq #"Interrupted\." (:text r)))))
+      (is (not (re-find #"(?m)^3$" (:text r)))))
     (let [r (tc/run-visit sock [[(str "Thread/sleep 60000)\r" ctrl-c) #"Interrupted\."]] {:wait-for-prompt? false})]
       (is (= 1 (:status r)))
       (is (= 1 (count (re-seq #"Interrupted\." (:text r))))))))
