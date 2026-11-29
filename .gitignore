@@ -5,3 +5,4 @@ rebel-readline-master/
 .rebel_readline_history
 *.sock
 __pycache__/
+Icon*
