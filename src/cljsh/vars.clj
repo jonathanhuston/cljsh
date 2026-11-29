@@ -2,7 +2,7 @@
   "$name in Clojure code: a symbol that resolves to nothing stands for the
   zsh variable of that name. wrap binds each such symbol, once, around a
   top-level form."
-  (:require [clojure.string :as str]))
+  (:require [cljsh.core]))
 
 (def ^:private dollar-name #"\$[A-Za-z_][A-Za-z0-9_]*")
 
