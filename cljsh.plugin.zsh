@@ -197,7 +197,15 @@ _cljsh_stop_server() {
 }
 
 _cljsh_zshexit() {
-  (( ZSH_SUBSHELL )) || _cljsh_stop_server
+  (( ZSH_SUBSHELL )) && return 0
+  # A line with a form whose command was still running (the tab closed during
+  # it) or that ended the shell (exit) has its entry pending. zsh has saved
+  # its history before this hook, so the entry is appended to the file too.
+  if (( ${+_cljsh_history_due} )); then
+    _cljsh_add_typed_history
+    [[ -n ${HISTFILE-} ]] && (( ${SAVEHIST:-0} > 0 )) && fc -AI 2>/dev/null
+  fi
+  _cljsh_stop_server
 }
 
 # ---------------------------------------------------------------- frames
@@ -653,15 +661,24 @@ _cljsh_line_finish() {
 # The rewritten line is kept out (status 1), but zsh keeps it as the newest
 # entry until the next history entry is made, so the typed text is added by
 # _cljsh_precmd, after the command: that also drops the rewritten line.
+# print -s does not apply hist_ignore_dups, so a typed text equal to the one
+# added for the line before is skipped here (_cljsh_last_typed; any line zsh
+# adds itself comes between and clears it).
 _cljsh_addhistory() {
-  local -i _cljsh_ignore_space=0 _cljsh_was_rewritten=$_cljsh_rewritten
+  local -i _cljsh_ignore_space=0 _cljsh_ignore_dups=0 _cljsh_was_rewritten=$_cljsh_rewritten
   [[ -o hist_ignore_space ]] && _cljsh_ignore_space=1
+  [[ -o hist_ignore_dups || -o hist_ignore_all_dups ]] && _cljsh_ignore_dups=1
   emulate -L zsh
   local _cljsh_text=${(F)_cljsh_typed}
   _cljsh_forget_typed
-  (( _cljsh_was_rewritten )) || return 0
-  if [[ $_cljsh_text != ' '* ]] || (( ! _cljsh_ignore_space )); then
-    typeset -g _cljsh_history_due=$_cljsh_text
+  if (( ! _cljsh_was_rewritten )); then
+    typeset -g _cljsh_last_typed=
+    return 0
+  fi
+  if [[ $_cljsh_text == ' '* ]] && (( _cljsh_ignore_space )); then
+    typeset -g _cljsh_last_typed=
+  elif [[ $_cljsh_text != "${_cljsh_last_typed-}" ]] || (( ! _cljsh_ignore_dups )); then
+    typeset -g _cljsh_history_due=$_cljsh_text _cljsh_last_typed=$_cljsh_text
   fi
   return 1
 }

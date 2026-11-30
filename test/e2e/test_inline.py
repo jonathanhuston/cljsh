@@ -1,6 +1,7 @@
 """End to end: Clojure forms as arguments of zsh commands typed at the prompt."""
 import os
 import re
+import signal
 import sys
 import unittest
 
@@ -311,6 +312,17 @@ class InlineTests(unittest.TestCase):
         finally:
             self.run_line("unsetopt hist_ignore_space", [])
 
+    def test_hist_ignore_dups(self):
+        z = self.z
+        try:
+            self.run_line("setopt hist_ignore_dups", [])
+            self.run_line("argshow (+ 1 2)", ['n=1 "3"'])
+            self.run_line("argshow (+ 1 2)", ['n=1 "3"'])
+            self.run_line("fc -ln -3", ["setopt hist_ignore_dups", "argshow (+ 1 2)"])
+            self.assertEqual(1, len(re.findall(r"(?m)^argshow \(\+ 1 2\)$", z.text())), z._dump())
+        finally:
+            self.run_line("unsetopt hist_ignore_dups", [])
+
 
 class InlineLifecycleTests(unittest.TestCase):
     def test_first_use_is_an_inline_form(self):
@@ -327,6 +339,38 @@ class InlineLifecycleTests(unittest.TestCase):
         finally:
             z.close()
         wait_until(lambda: not server_pids(z.dir), 8)
+
+    def check_history_kept_at_exit(self, line, end):
+        """Type line (its command still running, or ending the shell), end the shell
+        with end(z), and wait for line to be in the history file."""
+        z = ZshSession("bare1")
+        hist = os.path.join(z.dir, "hist")
+        try:
+            z.send(ARGSHOW); z.wait_for_prompt()
+            z.send(f"HISTFILE={hist} SAVEHIST=100\r"); z.wait_for_prompt()
+            z.send(line + "\r")
+            z.wait_for_match(r'(?m)^n=1 "3"$', timeout=40)
+            end(z)
+
+            def written():
+                try:
+                    with open(hist) as f:
+                        return line in f.read().splitlines()
+                except FileNotFoundError:
+                    return False
+            wait_until(written, 10)
+        finally:
+            z.close()
+            wait_until(lambda: not server_pids(z.dir), 8)
+
+    def test_history_kept_when_the_tab_closes_during_the_command(self):
+        def hang_up(z):
+            z.pump(0.5)
+            os.kill(z.pid, signal.SIGHUP)
+        self.check_history_kept_at_exit("argshow (+ 1 2); sleep 30", hang_up)
+
+    def test_history_kept_when_the_line_exits(self):
+        self.check_history_kept_at_exit("argshow (+ 1 2); exit", lambda z: None)
 
     def test_plain_lines_do_not_start_clojure(self):
         z = ZshSession("bare1")
