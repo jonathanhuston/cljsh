@@ -81,7 +81,11 @@ Found while building (2026-11-29) and decided in favour of leaving lines alone:
 - a redirection's target is never a form;
 - a `#` comment (with `interactivecomments`) hides forms up to the end of its line;
 - a line with a here-document, or with `case` or a comment inside `$(…)` or a
-  parenthesised group, is left untouched as a whole.
+  parenthesised group, is left untouched as a whole;
+- a command whose alias puts the next word in command position (`alias t=time`) is left
+  alone;
+- text longer than 1000 characters is not scanned, because scan time grows faster than
+  the text.
 
 zsh treats a Clojure quote (`'x`) as the start of a string, so the plugin finds the end
 of each form itself and does not rely on zsh's tokenizer for that.
@@ -89,12 +93,11 @@ of each form itself and does not rely on zsh's tokenizer for that.
 When the scan cannot make sense of a line, it leaves the whole line untouched and zsh
 handles it as before.
 
-One valid zsh line does change meaning: a parenthesised single name as an argument, such
-as `ls (README)`, is a zsh pattern that matches the file `README`, and becomes a call of a
-Clojure function `README`. I accept that, because nobody writes `ls (README)` for
-`ls README`, while zero-argument calls such as `invoice (next-number) leg` are a natural
-use. The alternative is to require whitespace inside every form, which would rule out
-`(next-number)`. (my call)
+A parenthesised single name as an argument, such as `ls (README)`, becomes a call of a
+Clojure function `README`, so that zero-argument calls such as `invoice (next-number) leg`
+work. I first wrote that this changes a valid zsh line. The final review showed it does not:
+plain zsh reads a bare parenthesised word as glob qualifiers and reports an error (unless
+`bare_glob_qual` is off), so no line that worked before changes. (my call)
 
 To pass a parenthesised word literally, quote it or escape the parentheses, as in plain
 zsh. `CLJSH_INLINE=0` turns the whole feature off. (my call)
@@ -106,8 +109,8 @@ zsh. `CLJSH_INLINE=0` turns the whole feature off. (my call)
 | a string | that string, as one argument, exactly (spaces, newlines, glob characters and the empty string included; zsh does not expand it again) |
 | `nil` | no argument |
 | any other single value (a number, keyword, symbol, boolean, character, a file or path, any other object) | one argument: its `str` |
-| a vector, list, sequence or set | one argument per element, each by the rules above; a nested collection or map element is passed as its `pr-str` |
-| a map | one argument: its `pr-str` |
+| a vector, list, sequence or set, a Java array or any other `java.util.Collection` | one argument per element, by these rules (a `nil` element gives none); a nested collection, array or map element as its `pr-str` |
+| a map (a Clojure map or any `java.util.Map`) | one argument: its `pr-str` |
 
 Lazy sequences are realised in full. Anything the form prints (`println`) goes to the
 terminal, not into the argument.
@@ -143,6 +146,14 @@ change the shell. Definitions and other state in the Clojure process persist as 
 Inline forms are for computing values; to change the shell from Clojure, use a `(` visit.
 
 ## Limits (my call)
+
+- **Goal 5 as built (2026-11-29).** The command that has the failed form never runs, in
+  any position, and without relying on a signal: the argument expansion itself fails. The
+  rest of the line is abandoned for every foreground position, including a pipeline
+  segment and an explicit subshell, by also interrupting the interactive shell. A
+  background job only stops itself, so that what the user is typing is kept. An `INT` trap
+  of the user's, or `setopt no_monitor`, can let the rest of the line run after a failure
+  in a pipeline segment or subshell; it cannot make the failed command run.
 
 - **Only lines that pass through the editor are rewritten.** The up arrow works, and so
   does `!!` with `hist_verify` set (oh-my-zsh sets it), because the recalled text is in
