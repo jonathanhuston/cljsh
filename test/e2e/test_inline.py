@@ -340,6 +340,40 @@ class InlineTests(unittest.TestCase):
         finally:
             self.run_line("unsetopt hist_ignore_all_dups", [])
 
+
+class OtherLineFinishHookTests(unittest.TestCase):
+    """Another zle-line-finish hook that redraws the prompt, registered the standard
+    way after the plugin (as powerlevel10k's is, lazily, at the first prompt): the
+    redraw must not show the rewritten line."""
+
+    def check_typed_line_stays(self, mode, hook):
+        z = ZshSession(mode)
+        try:
+            z.send(hook + "\r"); z.wait_for_prompt()
+            z.send("add-zle-hook-widget line-finish _e2e_redraw\r"); z.wait_for_prompt()
+            z.send(ARGSHOW); z.wait_for_prompt()
+            z.send("cljsh-eval nil; echo warm=$?\r"); z.wait_for("warm=0", timeout=40); z.wait_for_prompt()
+            z.clear()
+            typed = "argshow a (+ 1234 5555) leg"
+            z.send(typed + "\r")
+            z.wait_for_match(line('n=3 "a"|"6789"|"leg"')); z.wait_for_prompt()
+            self.assertEqual(1, sum(ln.endswith(typed) for ln in z.screen.lines()), z._dump())
+            self.assertNotIn("_cljsh_arg", z.text())
+        finally:
+            z.close()
+
+    def test_reset_prompt(self):
+        self.check_typed_line_stays("bare1", "_e2e_redraw() { zle .reset-prompt }")
+
+    def test_transient_prompt(self):
+        # As powerlevel10k's transient prompt: the two-line prompt of an accepted
+        # line is redrawn as one line, and the next prompt has two lines again.
+        self.check_typed_line_stays(
+            "bare2",
+            "_e2e_redraw() { PS1='ZSH> '; zle .reset-prompt }; "
+            "_e2e_two_lines() { PS1=$'TOPLINE\\nZSH> ' }; precmd_functions+=(_e2e_two_lines)")
+
+
 class InlineLifecycleTests(unittest.TestCase):
     def test_first_use_is_an_inline_form(self):
         z = ZshSession("bare1")

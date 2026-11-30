@@ -180,6 +180,11 @@ Forms as arguments:
   tabs) with this tab's next command, or when the shell exits; without them, as every entry
   does, when the shell exits. `hist_ignore_all_dups` applies to lines with a form;
   `hist_ignore_dups` alone does not, so such a line typed twice in a row gives two entries.
+- The typed line stays on screen because cljsh's `zle-line-finish` hook runs after the
+  others: each time a line starts, cljsh moves its hook back to the end of those added with
+  `add-zle-hook-widget`. A hook added while the line is being edited, or a plugin that
+  replaces the `zle-line-finish` widget itself (`zle -N`) after cljsh is loaded, can still
+  redraw that line as the rewritten text. The command runs as typed either way.
 - An INT trap of yours (`TRAPINT`, `trap … INT`) can let the rest of the line run after a
   form failed in a pipeline segment or a subshell, since abandoning the line then takes an
   interrupt; so does `setopt no_monitor`, without which a foreground segment cannot be told

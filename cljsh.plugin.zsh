@@ -646,10 +646,14 @@ _cljsh_forget_typed() {
 }
 
 # zle-line-finish: when the accepted line has inline forms, zsh runs the
-# rewritten line while the screen keeps the typed one (zle -I first). Records
-# what was typed for _cljsh_addhistory. Not for vared, select and the like.
-# Runs with the user's options, which the scanner reads; leaves the user's
-# variables ($REPLY included) as they were.
+# rewritten line while the screen keeps the typed one. Records what was typed
+# for _cljsh_addhistory. Not for vared, select and the like. Runs with the
+# user's options, which the scanner reads; leaves the user's variables ($REPLY
+# included) as they were.
+# The screen is left alone only if nothing redraws the line after the swap:
+# zle -R first draws what an earlier hook left pending (a reset-prompt, such as
+# a transient prompt's), zle -I then ends drawing for this line, and
+# _cljsh_put_line_finish_last keeps this the last line-finish hook.
 _cljsh_line_finish() {
   [[ $CONTEXT == start || $CONTEXT == cont ]] || return 0
   local REPLY _cljsh_prefix=
@@ -664,9 +668,28 @@ _cljsh_line_finish() {
   if [[ ${CLJSH_INLINE-} != 0 && $BUFFER == *[$' \t\n']\(* ]] &&
      _cljsh_inline_rewrite "$_cljsh_prefix" "$BUFFER"; then
     _cljsh_rewritten=1
+    zle -R
     zle -I
     BUFFER=$REPLY
   fi
+  return 0
+}
+
+# zle-line-init, and at load: makes _cljsh_line_finish the last zle-line-finish
+# hook again if one was added after it (powerlevel10k adds its own at the
+# first prompt, after a plugin line in .zshrc). The other hooks keep their
+# numbers and order; only cljsh's entry gets the highest number. Nothing is
+# done if cljsh's hook was removed. Always status 0: a failing hook would stop
+# the line-init hooks after it.
+_cljsh_put_line_finish_last() {
+  emulate -L zsh
+  local -a _cljsh_hooks _cljsh_others
+  zstyle -a zle-line-finish widgets _cljsh_hooks || return 0
+  [[ ${${(@on)_cljsh_hooks}[-1]} == <->:_cljsh_line_finish ]] && return 0
+  _cljsh_others=(${_cljsh_hooks:#<->:_cljsh_line_finish})
+  (( $#_cljsh_others < $#_cljsh_hooks )) || return 0
+  local -i _cljsh_last=${${(@On)${(@M)_cljsh_others#<->:}%:}[1]:-0}
+  zstyle zle-line-finish widgets $_cljsh_others $(( _cljsh_last + 1 )):_cljsh_line_finish
   return 0
 }
 
@@ -702,6 +725,8 @@ add-zsh-hook zshexit _cljsh_zshexit
 add-zsh-hook zshaddhistory _cljsh_addhistory
 autoload -Uz add-zle-hook-widget
 add-zle-hook-widget line-finish _cljsh_line_finish
+add-zle-hook-widget line-init _cljsh_put_line_finish_last
+_cljsh_put_line_finish_last
 _cljsh_put_hook_first
 zle -N cljsh-paren _cljsh_paren
 bindkey -M emacs '(' cljsh-paren

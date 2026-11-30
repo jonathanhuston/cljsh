@@ -204,9 +204,17 @@ class ZshSession:
     the user's history is left alone; user_histfile() is the HISTFILE the
     user's configuration chose. XDG_STATE_HOME,
     XDG_RUNTIME_DIR, TMPDIR and CLJSH_RC (which does not exist) point into a
-    temp dir; env adds or overrides variables."""
+    temp dir; env adds or overrides variables.
 
-    def __init__(self, mode="bare1", env=None, rows=30, cols=100):
+    load says when the plugin under test is sourced: "prompt", typed at the
+    first prompt; or, in real mode only, "zshrc", at the end of the temporary
+    .zshrc, after the user's own (as a plugin line in ~/.zshrc would), before
+    the first prompt. Either way it is sourced after any cljsh plugin the
+    user's configuration loads itself."""
+
+    def __init__(self, mode="bare1", env=None, rows=30, cols=100, load="prompt"):
+        if load not in ("prompt", "zshrc") or (load == "zshrc" and mode != "real"):
+            raise ValueError(f"load={load!r} with mode={mode!r}")
         self.mode = mode
         self.dir = os.path.realpath(tempfile.mkdtemp(prefix="cz"))
         SESSION_DIRS.append(self.dir)
@@ -236,7 +244,8 @@ class ZshSession:
                 f.write('[[ -r $_cljsh_e2e_zdotdir/.zshrc ]] && source $_cljsh_e2e_zdotdir/.zshrc\n'
                         f"print -rl -- \"$HISTFILE\" $_cljsh_e2e_zdotdir >{zsh_quote(self._user_histfile_record())}\n"
                         f"HISTFILE={zsh_quote(os.path.join(zdot, '.zsh_history'))}\n"
-                        "SAVEHIST=1000\n")
+                        "SAVEHIST=1000\n"
+                        + (f"source {zsh_quote(PLUGIN)}\n" if load == "zshrc" else ""))
             child_env["ZDOTDIR"] = zdot
         for k in ("CLJSH_PREWARM", "CLJSH_JVM_OPTS", "CLJSH_START_TIMEOUT"):
             child_env.pop(k, None)
@@ -271,7 +280,8 @@ class ZshSession:
             elif mode == "bare2":
                 self.send("PS1=$'TOPLINE\\nZSH> '\r")
             # The quotes keep the typed line from matching the marker it prints.
-            self.send(f"source {PLUGIN}; print -r -- __cljsh_sess''ion_ready__\r")
+            source = f"source {PLUGIN}; " if load == "prompt" else ""
+            self.send(f"{source}print -r -- __cljsh_sess''ion_ready__\r")
             self.wait_for_match(r"(?m)^__cljsh_session_ready__$", timeout=30)
             self.wait_for_prompt()
         except BaseException:

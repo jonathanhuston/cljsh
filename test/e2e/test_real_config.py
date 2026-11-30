@@ -8,7 +8,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ptyscreen import ZshSession, form, form_slow, leftover_servers  # noqa: E402
+from ptyscreen import PLUGIN, ZshSession, form, form_slow, leftover_servers  # noqa: E402
 
 # The cooked terminal's flag, not "-icanon".
 COOKED = r"(?<![-\w])icanon\b"
@@ -42,9 +42,11 @@ def line(text):
     return r"(?m)^" + re.escape(text) + r"$"
 
 
-@unittest.skipUnless(os.environ.get("CLJSH_E2E_REAL") == "1", "set CLJSH_E2E_REAL=1")
-class RealConfigTests(unittest.TestCase):
-    """One shell with the real configuration; the first visit starts the process."""
+class RealConfigBase(unittest.TestCase):
+    """One shell with the real configuration, the plugin under test sourced as
+    load says (see ZshSession); the first visit starts the process."""
+
+    load = "prompt"
 
     @classmethod
     def setUpClass(cls):
@@ -53,11 +55,15 @@ class RealConfigTests(unittest.TestCase):
         # must agree for this check to stand.
         cls.histfile = os.path.join(os.environ.get("ZDOTDIR") or os.path.expanduser("~"), ".zsh_history")
         cls.history_before = history_state(cls.histfile)
-        cls.z = ZshSession("real")
+        cls.z = ZshSession("real", load=cls.load)
         try:
             if cls.z.user_histfile() != cls.histfile:
                 raise AssertionError(f"the configuration's HISTFILE is {cls.z.user_histfile()!r}, "
                                      f"not {cls.histfile!r}: update this module's history check")
+            # The plugin under test, not a cljsh plugin the configuration loads itself.
+            cls.z.send("print -r -- plugin-from=${functions_source[_cljsh_line_finish]}\r")
+            cls.z.wait_for_match(r"(?m)^plugin-from=" + re.escape(PLUGIN) + "$")
+            cls.z.wait_for_prompt()
             form_slow(cls.z, "+ 0 0)", "=> ")
             cls.z.wait_for_match(r"(?m)^0$")
             cls.z.wait_for_prompt()
@@ -89,6 +95,60 @@ class RealConfigTests(unittest.TestCase):
         for e in expected:
             self.z.wait_for_match(line(e))
         self.z.wait_for_prompt()
+
+
+class InlineFormTests:
+    """Inline forms in the real configuration: mixed into a RealConfigBase per load order."""
+
+    def test_inline_form_runs_and_line_stays(self):
+        z = self.z
+        typed = "argshow a (+ 1234 5555) leg"
+        self.run_line(typed, ['n=3 "a"|"6789"|"leg"'])
+        # The transient prompt leaves "❯ " before the typed line, unchanged.
+        self.assertEqual(1, sum(ln.endswith(typed) for ln in z.screen.lines()), z._dump())
+        self.assertRegex(z.text(), r"(?m)^❯ " + re.escape(typed) + "$")
+        self.assertNotIn("_cljsh_arg", z.text())
+
+    def test_inline_history_is_the_typed_line(self):
+        z = self.z
+        self.run_line("argshow f (+ 2 2)", ['n=2 "f"|"4"'])
+        self.run_line("fc -ln -1", ["argshow f (+ 2 2)"])
+        self.assertNotIn("_cljsh_arg", z.text())
+
+    def test_inline_history_file(self):
+        z = self.z
+        histfile = os.path.join(z.dir, "zdot", ".zsh_history")
+        self.run_line("argshow h (+ 1 2)", ['n=2 "h"|"3"'])
+        # The typed line is added to history after its command; under share_history
+        # it reaches the file with the next entry (or when the shell exits).
+        self.echo("after-inline-history")
+        with open(histfile, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+        # An entry is the text after ": <start>:<elapsed>;" with extended_history.
+        entries = [re.sub(r"^: \d+:\d+;", "", ln) for ln in text.split("\n")]
+        self.assertIn("argshow h (+ 1 2)", entries, text)
+        self.assertNotIn("_cljsh_arg", text)
+
+    def test_inline_failure_stops_the_line(self):
+        z = self.z
+        z.send("argshow x (/ 1 0); echo also-not-run\r")
+        z.wait_for_match(line("Divide by zero")); z.wait_for_prompt()
+        self.assertIsNone(re.search(r"(?m)^n=", z.text()), z._dump())
+        self.assertIsNone(re.search(r"(?m)^also-not-run$", z.text()), z._dump())
+        lines = self.shown()
+        self.assertRegex(lines[-2], "^" + PROMPT_TOP.format("~") + "$")
+        self.assertRegex(lines[-1], r"^❯( {2,}\S.*)?$")
+
+    def test_plain_line_unchanged(self):
+        z = self.z
+        self.run_line("echo plain-after-inline", ["plain-after-inline"])
+        self.assertEqual(1, len(re.findall(line("plain-after-inline"), z.text())), z._dump())
+
+
+@unittest.skipUnless(os.environ.get("CLJSH_E2E_REAL") == "1", "set CLJSH_E2E_REAL=1")
+class RealConfigTests(InlineFormTests, RealConfigBase):
+    """The plugin typed at the first prompt, after the configuration's own prompt has
+    been drawn."""
 
     def test_results_visible_and_prompt_follows_cd(self):
         z = self.z
@@ -151,45 +211,6 @@ class RealConfigTests(unittest.TestCase):
         # A command typed in full is run as typed.
         self.echo("typed-after-visit")
 
-    def test_inline_form_runs_and_line_stays(self):
-        z = self.z
-        typed = "argshow a (+ 1234 5555) leg"
-        self.run_line(typed, ['n=3 "a"|"6789"|"leg"'])
-        # The transient prompt leaves "❯ " before the typed line, unchanged.
-        self.assertEqual(1, sum(ln.endswith(typed) for ln in z.screen.lines()), z._dump())
-        self.assertRegex(z.text(), r"(?m)^❯ " + re.escape(typed) + "$")
-        self.assertNotIn("_cljsh_arg", z.text())
-
-    def test_inline_history_is_the_typed_line(self):
-        z = self.z
-        self.run_line("argshow f (+ 2 2)", ['n=2 "f"|"4"'])
-        self.run_line("fc -ln -1", ["argshow f (+ 2 2)"])
-        self.assertNotIn("_cljsh_arg", z.text())
-
-    def test_inline_history_file(self):
-        z = self.z
-        histfile = os.path.join(z.dir, "zdot", ".zsh_history")
-        self.run_line("argshow h (+ 1 2)", ['n=2 "h"|"3"'])
-        # The typed line is added to history after its command; under share_history
-        # it reaches the file with the next entry (or when the shell exits).
-        self.echo("after-inline-history")
-        with open(histfile, "rb") as f:
-            text = f.read().decode("utf-8", "replace")
-        # An entry is the text after ": <start>:<elapsed>;" with extended_history.
-        entries = [re.sub(r"^: \d+:\d+;", "", ln) for ln in text.split("\n")]
-        self.assertIn("argshow h (+ 1 2)", entries, text)
-        self.assertNotIn("_cljsh_arg", text)
-
-    def test_inline_failure_stops_the_line(self):
-        z = self.z
-        z.send("argshow x (/ 1 0); echo also-not-run\r")
-        z.wait_for_match(line("Divide by zero")); z.wait_for_prompt()
-        self.assertIsNone(re.search(r"(?m)^n=", z.text()), z._dump())
-        self.assertIsNone(re.search(r"(?m)^also-not-run$", z.text()), z._dump())
-        lines = self.shown()
-        self.assertRegex(lines[-2], "^" + PROMPT_TOP.format("~") + "$")
-        self.assertRegex(lines[-1], r"^❯( {2,}\S.*)?$")
-
     def test_glob_still_works(self):
         z = self.z
         d = os.path.join(z.dir, "globs")
@@ -201,10 +222,13 @@ class RealConfigTests(unittest.TestCase):
         finally:
             self.run_line("builtin cd -q ~", [])
 
-    def test_plain_line_unchanged(self):
-        z = self.z
-        self.run_line("echo plain-after-inline", ["plain-after-inline"])
-        self.assertEqual(1, len(re.findall(line("plain-after-inline"), z.text())), z._dump())
+
+@unittest.skipUnless(os.environ.get("CLJSH_E2E_REAL") == "1", "set CLJSH_E2E_REAL=1")
+class RealConfigZshrcLoadTests(InlineFormTests, RealConfigBase):
+    """The plugin sourced at the end of .zshrc, before the first prompt, as the user's
+    own setup does."""
+
+    load = "zshrc"
 
 
 if __name__ == "__main__":
