@@ -30,10 +30,15 @@ _cljsh_inline_rewrite() {
   local -a _cljsh_c _cljsh_forms
   _cljsh_c=("${(@s::)_cljsh_s}")
   local -i _cljsh_n=$#_cljsh_c _cljsh_i=1 _cljsh_p=$#1 _cljsh_depth=0 _cljsh_e _cljsh_k
-  # _cljsh_state: cmd (a command word comes next), arg (in argument position) or
-  # none (no forms until the next separator).
+  # _cljsh_state: cmd (a command word comes next), arg (in argument position),
+  # none (no forms until the next separator), fnkw (after `function`: names, `()` or
+  # the body's `{` come next) or fnhead (after a function head's `()`: `{` comes next).
 
   while (( _cljsh_i <= _cljsh_n )); do
+    if [[ $_cljsh_state == fn* ]]; then
+      _cljsh_fnhead || return 1
+      continue
+    fi
     case $_cljsh_c[_cljsh_i] in
       ([[:blank:]])
         (( _cljsh_i++ )) ;;
@@ -58,7 +63,10 @@ _cljsh_inline_rewrite() {
         _cljsh_state=none; (( _cljsh_i++ )) ;;
       ('(')
         if [[ $_cljsh_state == cmd ]]; then
-          if [[ $_cljsh_c[_cljsh_i+1] == '(' ]]; then
+          if [[ $_cljsh_c[_cljsh_i+1] == ')' ]]; then
+            (( _cljsh_i += 2 ))              # an anonymous function's `()`
+            _cljsh_state=fnhead
+          elif [[ $_cljsh_c[_cljsh_i+1] == '(' ]]; then
             (( _cljsh_i++ ))                 # (( arithmetic ))
             _cljsh_group '(' ')' || return 1
             _cljsh_state=none
@@ -81,7 +89,9 @@ _cljsh_inline_rewrite() {
           fi
         fi
         _cljsh_word || return 1
-        [[ $_cljsh_w == '()' ]] && _cljsh_state=none ;;
+        if [[ $_cljsh_w == '()' ]]; then     # `f ()`, `f g ()`: a function head
+          [[ $_cljsh_state == arg ]] && _cljsh_state=fnhead || _cljsh_state=none
+        fi ;;
       ('#')
         if (( _cljsh_ic )); then             # a comment, to the end of the line
           while (( _cljsh_i <= _cljsh_n )) && [[ $_cljsh_c[_cljsh_i] != $'\n' ]]; do
@@ -97,8 +107,12 @@ _cljsh_inline_rewrite() {
         case $_cljsh_w in
           ([[:alpha:]_][[:alnum:]_]#(|\[*\])(|+)=*) ;;      # a prefix assignment
           (if|then|else|elif|while|until|do|time|\!|coproc|\{|nocorrect) ;;
-          (for|foreach|select|case|function|repeat|fi|done|esac|\}|*\(\)|noglob)
+          (for|foreach|select|case|repeat|fi|done|esac|\}|noglob)
             _cljsh_state=none ;;
+          (function)
+            _cljsh_state=fnkw ;;
+          (*\(\))                                         # f() {
+            _cljsh_state=fnhead ;;
           (\[\[)
             _cljsh_cond || return 1
             _cljsh_state=none ;;
@@ -323,6 +337,30 @@ _cljsh_group() {
   (( depth == 0 )) || return 1
   [[ $1 == '(' && ${(j::)_cljsh_c[start,_cljsh_i-1]} == (|*[^[:alnum:]_])case(|[^[:alnum:]_]*) ]] &&
     return 1
+  return 0
+}
+
+# In a function definition's head (state fnkw or fnhead, see _cljsh_inline_rewrite):
+# consumes the next name, `()` or the `{` that opens the body, after which the body is
+# scanned as ordinary commands. Fails on anything else (a parenthesised body
+# `f () ( … )`, a body without braces `f () cmd`), so the text stays untouched.
+_cljsh_fnhead() {
+  while [[ $_cljsh_c[_cljsh_i] == [[:space:]] ]]; do
+    [[ $_cljsh_state == fnkw && $_cljsh_c[_cljsh_i] == $'\n' ]] && return 1
+    (( _cljsh_i++ ))
+  done
+  (( _cljsh_i <= _cljsh_n )) || return 0
+  if [[ $_cljsh_c[_cljsh_i] == '{' && $_cljsh_c[_cljsh_i+1] == ([[:space:]]|) ]]; then
+    (( _cljsh_i++ ))
+    _cljsh_state=cmd
+    return 0
+  fi
+  [[ $_cljsh_state == fnkw ]] || return 1
+  _cljsh_word || return 1
+  case $_cljsh_w in
+    (*\(\)) _cljsh_state=fnhead ;;
+    (|*[\(\)]*) return 1 ;;
+  esac
   return 0
 }
 

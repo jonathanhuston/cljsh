@@ -124,6 +124,21 @@ REWRITTEN = [
     ('show (f "x y" \'q)', [['(f "x y" \'q)']]),
 ]
 
+# Function bodies are ordinary commands; each row defines the function and calls it.
+FUNCTION_ROWS = [
+    ('f() { show (f 1) }; f', [['(f 1)']]),
+    ('f () { show a (g 2) b; }; f', [['a', '(g 2)', 'b']]),
+    ('function f { show (f 1) }; f', [['(f 1)']]),
+    ('function f () { show (f 1) }; f', [['(f 1)']]),
+    ('function f() { show (f 1) }; f', [['(f 1)']]),
+    ('f() {\nshow (f 1)\n}\nf', [['(f 1)']]),
+    ('f ()\n{ show (f 1) }; f', [['(f 1)']]),
+    ('f g () { show (f 1) }; g', [['(f 1)']]),
+    ('() { show (f 1) $1 } a', [['(f 1)', 'a']]),
+    ('function { show (f 1) }', [['(f 1)']]),
+    ('f() { { show (f 1) } }; f', [['(f 1)']]),
+]
+
 UNTOUCHED = [
     'foo && (cd x; make)', '(cd /tmp; ls)', '{ (cd x) }', 'x=(1 2 3)', 'x+=(4 5)',
     'typeset -a x=(a b)', 'ls (foo|bar)*.txt', 'ls (foo|bar)', 'ls (*.txt)', 'ls *(.)',
@@ -135,7 +150,11 @@ UNTOUCHED = [
     'print $((1+2))', 'show ()', 'show (+ 1 2', 'show (str "abc)',
     'cat <<EOF\nx (a b)\nEOF', 'echo plain',
     # Beyond the brief's floor.
-    'f() { echo (a b) }', 'f () { echo (a b) }', 'case $x in a) echo (b c);; esac',
+    # Function definitions whose body is not a `{ … }` block.
+    'f () ( show (f 1) )', 'f() (show (f 1))', 'f () show (f 1)', 'f() show (f 1)',
+    'function f () ( show (f 1) )', 'function f show (f 1)', 'f ()\nshow (f 1)',
+    'function f\n{ show (f 1) }', 'f() {show (f 1) }', '() ( show (f 1) )',
+    'case $x in a) echo (b c);; esac',
     'case $x in\n(a b) echo (c d);;\nesac', 'echo $(case $x in a) echo (f 1);; esac)',
     'echo a\\ (b c)', 'echo hi | (cat)', 'time (sleep 0)', '! (true)', 'coproc (cat)',
     '2>/dev/null (cd x)', '{fd}>/dev/null (cd x)', 'echo $[ (1 + 2) * 3 ]',
@@ -151,8 +170,8 @@ UNTOUCHED = [
 
 
 class RewriteTests(unittest.TestCase):
-    def check_rewritten(self, setopt):
-        for line, expected in REWRITTEN:
+    def check_rewritten(self, setopt, rows=REWRITTEN):
+        for line, expected in rows:
             with self.subTest(line=line, setopt=setopt):
                 status, reply, calls, err = scan(line, setopt=setopt)
                 self.assertEqual(status, 0, f"REPLY={reply!r} stderr={err!r}")
@@ -165,6 +184,12 @@ class RewriteTests(unittest.TestCase):
 
     def test_rewritten_lines_under_hostile_options(self):
         self.check_rewritten(HOSTILE_OPTS)
+
+    def test_function_bodies(self):
+        # Under ignorebraces a `}` closes a body only after a separator (zsh's rule, not
+        # the scanner's), so the hostile run of these rows leaves that option out.
+        for setopt in ("", HOSTILE_OPTS.replace("ignorebraces ", "")):
+            self.check_rewritten(setopt, FUNCTION_ROWS)
 
     def test_untouched_lines(self):
         for line in UNTOUCHED:

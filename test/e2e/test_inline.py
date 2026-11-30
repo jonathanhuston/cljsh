@@ -134,9 +134,12 @@ class InlineTests(unittest.TestCase):
         self.assertRegex(z.text(), r"(?m)^for w in aa bbb; do(\n|\\n)argshow \(count \$w\)(\n|\\n)done$")
         self.assertNotIn("_cljsh_arg", z.text())
 
+    def test_function_defined_on_one_line(self):
+        self.run_line("inlfn1() { argshow (inc 41) }", [])
+        self.run_line("inlfn1", ['n=1 "42"'])
+
     def test_function_defined_at_prompt(self):
-        # A body on the line of `inlfn() {` is not scanned (cljsh-inline.zsh leaves the
-        # rest of a line after `f()` alone), so the body is typed on continuation lines.
+        # The body typed on continuation lines.
         z = self.z
         z.send("inlfn() {\r"); z.wait_for_match(r"(?m)^[a-z ]*> $|^[a-z ]*>$")
         z.send("argshow (inc 41)\r"); z.wait_for_match(r"(?m)^[a-z ]*> $|^[a-z ]*>$")
