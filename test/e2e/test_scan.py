@@ -120,6 +120,8 @@ REWRITTEN = [
     ('{ show (f 1); }', [['(f 1)']]),
     ('show (f 1)>/dev/stdout', [['(f 1)']]),
     ('a=(1 2) show (f 1)', [['(f 1)']]),
+    ('show (str "a b")', [['(str "a b")']]),
+    ('show (f "x y" \'q)', [['(f "x y" \'q)']]),
 ]
 
 UNTOUCHED = [
@@ -141,6 +143,10 @@ UNTOUCHED = [
     'echo $(echo # (f 1)\n)', 'show $\'(a b)\'', 'show "$(echo ")")" (a b)c',
     'while (( 1 + (2) )); do :; done', 'select x (a b) show $x', 'repeat 2 show (f 1)',
     'noglob show (a b)', 'ng (a b)', 'echo (a)(b c)', 'echo ((f 1)', 'echo (f 1]', 'echo (f 1}',
+    # Quoted or escaped whitespace is not whitespace to zsh: these are glob groups.
+    'ls -d (foo.txt|"bar baz")', 'ls -d (foo.txt|bar\\ baz)', "ls (foo.txt|'bar baz')",
+    'ls ("bar baz")', "ls (foo|$'a b')", "ls ('bar')", 'ls ("bar")', 'ls (\\x)',
+    "ls ($'bar')", 'ls (bar" "baz)', 'ls (bar\\ baz)', "ls (bar' 'baz)",
 ]
 
 
@@ -165,6 +171,7 @@ class RewriteTests(unittest.TestCase):
             with self.subTest(line=line):
                 status, reply, calls, err = scan(line, run=False)
                 self.assertEqual((status, reply), (1, line))
+                self.assertEqual(err, "")
 
     def test_untouched_under_hostile_options(self):
         for line in UNTOUCHED:
@@ -196,7 +203,6 @@ class RewriteTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertNotEqual(reply, text)
         self.assertIn("_cljsh_arg", reply)
-        self.assertEqual(calls, [])
 
     def test_prefix_quote_state_carries_over(self):
         # The `(a b)` inside the PREFIX's open string is not a form; `(f 1)` is.

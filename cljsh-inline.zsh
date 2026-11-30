@@ -70,8 +70,11 @@ _cljsh_inline_rewrite() {
         if [[ $_cljsh_state == arg && $_cljsh_c[_cljsh_i-1] == [[:space:]] ]]; then
           _cljsh_clj || return 1
           _cljsh_f=${(j::)_cljsh_c[_cljsh_i,_cljsh_e]}
+          # Without whitespace that zsh sees unquoted, it may be a zsh pattern: it is a
+          # form only if it holds no glob character and no zsh quoting (`("a b")`,
+          # `(x|'a b')`, `(a\ b)` and `('x')` are patterns for files).
           if [[ $_cljsh_c[_cljsh_e+1] == (|[[:space:]]|[\;\|\&\)\<\>]) && $_cljsh_f != '()' ]] &&
-             [[ $_cljsh_f == *[[:space:]]* || $_cljsh_f != *[\|\*\?\[\~\^\#\<]* ]]; then
+             { _cljsh_bare_space || [[ $_cljsh_f != *[\|\*\?\[\~\^\#\<\'\"\\]* ]] }; then
             (( _cljsh_i > _cljsh_p )) && _cljsh_forms+=($_cljsh_i $_cljsh_e)
             _cljsh_i=_cljsh_e+1
             continue
@@ -178,6 +181,25 @@ _cljsh_clj() {
           (( j++ ))
         done
         (( j <= _cljsh_n )) || return 1 ;;
+    esac
+    (( j++ ))
+  done
+  return 1
+}
+
+# Succeeds if the candidate form _cljsh_c[_cljsh_i,_cljsh_e] holds whitespace that zsh
+# would see unquoted: not inside '…', "…" or $'…', and not after a backslash.
+_cljsh_bare_space() {
+  local -i j=_cljsh_i
+  local quote=
+  while (( j <= _cljsh_e )); do
+    case $quote$_cljsh_c[j] in
+      ([[:space:]]) return 0 ;;
+      ('\'|'"\'|"\$'\\") (( j++ )) ;;            # an escape, outside or in "…", $'…'
+      ("'"|'"') quote=$_cljsh_c[j] ;;
+      ('$')
+        if [[ $_cljsh_c[j+1] == "'" ]]; then quote="\$'"; (( j++ )); fi ;;
+      ("''"|'""'|"\$''") quote= ;;
     esac
     (( j++ ))
   done
