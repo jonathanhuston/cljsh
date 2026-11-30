@@ -50,7 +50,7 @@ def start(z, text):
     takes keys, and a Ctrl-C it reads drops the keys typed before it, so wait
     until the typed line is shown, then give the evaluation time to begin."""
     z.send("("); z.wait_for_editor(); z.send(text + "\r")
-    z.wait_for_match(r"(?m)^user=> \(" + re.escape(text) + "$"); time.sleep(0.5)
+    z.wait_for_match(r"(?m)^user=> \(" + re.escape(text) + "$"); z.pump(0.5)
 
 
 class EscapeTests(unittest.TestCase):
@@ -85,7 +85,7 @@ class EscapeTests(unittest.TestCase):
         z = self.z
         before = pid(z)
         start(z, 'doseq [n [1 2 3]] (sh sleep 30) (println "after" n))')
-        time.sleep(0.5); z.send("\x03"); z.wait_for_match(INTERRUPTED); z.wait_for_prompt(timeout=5)
+        z.pump(0.5); z.send("\x03"); z.wait_for_match(INTERRUPTED); z.wait_for_prompt(timeout=5)
         self.assertNotIn("after 1", z.text()); self.assertEqual(before, pid(z))
 
     def test_second_ctrl_c_kills_a_runaway(self):
