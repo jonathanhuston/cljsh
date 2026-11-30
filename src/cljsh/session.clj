@@ -1,6 +1,7 @@
 (ns cljsh.session
   "A persistent REPL-like evaluator: one per server, called once per submitted line."
   (:require [clojure.main :as main]
+            [cljsh.shell :as shell]
             [cljsh.vars :as vars]
             [clojure.spec.alpha :as spec])
   (:import (clojure.lang LineNumberingPushbackReader Var)
@@ -56,7 +57,9 @@
                       (catch Throwable e
                         (throw (ex-info nil {:clojure.error/phase :read-source} e))))]
         (when-not (identical? form eof)
-          (let [v (eval (vars/wrap form))]
+          ;; $name reads a zsh variable only when a shell is listening; without
+          ;; one (loading ~/.cljshrc) the form is plain Clojure, as in stage one.
+          (let [v (eval (if (shell/listening?) (vars/wrap form) form))]
             (print-value v)
             (set! *3 *2) (set! *2 *1) (set! *1 v))
           (recur))))))

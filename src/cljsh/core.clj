@@ -82,11 +82,17 @@
 
 (defn getvar
   "The value of the zsh variable name (a string, symbol or keyword): a
-  string, number, vector (an array) or map (an association); nil when unset."
+  string, number, vector (an array) or map (an association); nil when unset.
+  Throws for argv and ARGC, which would be cljsh's own, not the caller's."
   [name']
   (let [n (name name')]
     (when-not (re-matches #"[A-Za-z_][A-Za-z0-9_]*" n)
       (throw (IllegalArgumentException. (str "Not a zsh variable name: " (pr-str n)))))
+    (when (#{"argv" "ARGC"} n)
+      (throw (IllegalArgumentException.
+              (str "$" n " cannot be read: while Clojure code runs, argv and ARGC belong to "
+                   "cljsh's own functions, not yours. Copy them to another variable first "
+                   "(args=(\"$@\")) and read that."))))
     (let [r (shell/request! :capture (str "_cljsh_getvar " n))]
       (when (zero? (:status r))
         (decode-var (decode r))))))

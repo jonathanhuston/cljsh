@@ -9,6 +9,12 @@
 
 (defonce ^:private context (atom {:cwd (System/getProperty "user.dir") :env {}}))
 
+(defn listening?
+  "Whether a shell is listening: the current connection's channel is open."
+  []
+  (let [ch *channel*]
+    (boolean (and ch (not (:closed? @(:state ch)))))))
+
 (defn cwd [] (:cwd @context))
 (defn env [] (:env @context))
 

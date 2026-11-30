@@ -67,3 +67,13 @@
     (let [r (run s "(throw (java.net.SocketTimeoutException. \"Read timed out\"))")]
       (is (= :error (:status r)))
       (is (re-find #"Read timed out" (:err r))))))
+
+(deftest dollar-names-without-a-shell
+  ;; Outside a connection (loading ~/.cljshrc) $name is plain Clojure, as in stage one.
+  (let [s (s/create)]
+    (is (= [1] (:vals (run s "(let [$x 1] $x)"))))
+    (is (= [2] (:vals (run s "((fn [$z] $z) 2)"))))
+    (is (= 3 (last (:vals (run s "(def $y 3) $y")))))
+    (let [r (run s "(count $sess_nope)")]
+      (is (= :error (:status r)))
+      (is (re-find #"Unable to resolve symbol: \$sess_nope" (:err r))))))

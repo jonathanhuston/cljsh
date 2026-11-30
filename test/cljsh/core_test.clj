@@ -64,3 +64,12 @@
       (is (= [["t" "export K='it'\\''s'"]] sent))
       (is (= "it's" (c/getenv "K")))
       (is (= {"A" "1" "K" "it's"} (c/getenv))))))
+
+(deftest argv-and-argc-are-refused
+  ;; They would be cljsh's own functions' positional parameters, not the user's.
+  (doseq [n ["argv" "ARGC" 'argv :ARGC]]
+    (let [[e sent] (with-shell* (fn [_ _] {:out "array\u0000x\u0000"})
+                     #(try (c/getvar n) nil (catch Exception e e)))]
+      (is (instance? IllegalArgumentException e) (str n))
+      (is (re-find #"cljsh's own functions" (str (ex-message e))) (str n))
+      (is (= [] sent) (str n)))))
