@@ -20,6 +20,16 @@ HOSTILE_OPTS = ("shwordsplit globsubst rcexpandparam nullglob extendedglob kshgl
                 "rcquotes ksharrays cshjunkiequotes ignorebraces nomultibyte "
                 "posixidentifiers octalzeroes cbases nounset warncreateglobal")
 
+# Seconds one case may take: a scan that does not end is a hang at the user's Enter.
+SCAN_TIMEOUT = 5
+
+# The scanner leaves longer text (PREFIX and TEXT together) untouched.
+SCAN_LIMIT = 1000
+
+# Characters that are whitespace to the C library but word characters to zsh, which
+# separates words only at space, tab and newline: CR, FF, VT, no-break space.
+NOT_ZSH_BLANKS = ["\r", "\f", "\v", "\u00a0"]
+
 DRIVER = r"""
 unset HISTFILE
 source "$SCAN_SCANNER" || exit 99
@@ -29,6 +39,7 @@ case $SCAN_STUB in
   (*) _cljsh_arg() { print -rn -- "x$1"$'\0' } ;;  # a form evaluates to its own source
 esac
 alias ng='noglob show'
+alias t=time sp='show ' nc=nocorrect sa='show a'
 show() { print -rn -- "$#"; printf '\0%s' "$@"; print -rn -- $'\0\n' }
 [[ -n $SCAN_SETOPT ]] && setopt ${=SCAN_SETOPT}
 _cljsh_inline_rewrite "$SCAN_PREFIX" "$SCAN_LINE"
@@ -63,8 +74,12 @@ def scan(line, prefix="", run=True, stub="form", setopt=""):
            "SCAN_SCANNER": SCANNER, "SCAN_LINE": line, "SCAN_PREFIX": prefix,
            "SCAN_EVAL": "1" if run else "0", "SCAN_STUB": stub,
            "SCAN_SETOPT": setopt, "SCAN_DIR": FILES_DIR}
-    p = subprocess.run(["zsh", "-f", DRIVER_PATH], env=env, cwd=TMP,
-                       capture_output=True, timeout=20)
+    try:
+        p = subprocess.run(["zsh", "-f", DRIVER_PATH], env=env, cwd=TMP,
+                           capture_output=True, timeout=SCAN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"the scan of {line!r} (prefix {prefix!r}) did not end "
+                             f"within {SCAN_TIMEOUT}s") from None
     out = p.stdout.decode("utf-8")
     if out.count("\0") < 2:
         raise AssertionError(f"driver failed (exit {p.returncode}): {p.stderr.decode()!r}")
@@ -122,7 +137,12 @@ REWRITTEN = [
     ('a=(1 2) show (f 1)', [['(f 1)']]),
     ('show (str "a b")', [['(str "a b")']]),
     ('show (f "x y" \'q)', [['(f "x y" \'q)']]),
-]
+    # A backslash-newline is nothing to zsh.
+    ('show a \\\n  (f 1)', [['a', '(f 1)']]),
+    ('show \\\n(f 1) b', [['(f 1)', 'b']]),
+    # An alias that is an ordinary command with arguments.
+    ('sa (f 1)', [['a', '(f 1)']]),
+] + [(f'show a{c}b (f 1)', [[f'a{c}b', '(f 1)']]) for c in NOT_ZSH_BLANKS]
 
 # Function bodies are ordinary commands; each row defines the function and calls it.
 FUNCTION_ROWS = [
@@ -166,7 +186,15 @@ UNTOUCHED = [
     'ls -d (foo.txt|"bar baz")', 'ls -d (foo.txt|bar\\ baz)', "ls (foo.txt|'bar baz')",
     'ls ("bar baz")', "ls (foo|$'a b')", "ls ('bar')", 'ls ("bar")', 'ls (\\x)',
     "ls ($'bar')", 'ls (bar" "baz)', 'ls (bar\\ baz)', "ls (bar' 'baz)",
-]
+    # A backslash-newline at command position: the next word is still a command word.
+    'make && \\\n  (cd build && ctest)', 'true && \\\n  for x (a b c) echo $x',
+    'true && \\\n  [[ $x == (a b) ]]', 'show a\\\n(f 1)', 'echo > \\\n (a b)',
+    # An alias that puts the next word in command position, or ends in a space.
+    't (echo sub shell)', 't (show (f 1))', 'nc (f 1)', 'sp (f 1)',
+] + [line for c in NOT_ZSH_BLANKS for line in (
+    f'if (( 1 )); then echo ok{c}; fi', f'show x{c}(a b)', f'show (f 1){c}',
+    f'true && {c}(cd x)', f'show {c}(f 1)', f'[[ x == (a{c}b) ]] && show (f 1)x',
+    f'f() {{{c}show (f 1) }}')]
 
 
 class RewriteTests(unittest.TestCase):
@@ -242,14 +270,23 @@ class RewriteTests(unittest.TestCase):
 
     def test_long_line_is_fast(self):
         line = "show" + "".join(f" (+ {i} {i} {i} {i})" for i in range(40))
-        line += " " + "x" * (2000 - len(line) - 1)
-        self.assertEqual(len(line), 2000)
+        line += " " + "x" * (SCAN_LIMIT - len(line) - 1)
+        self.assertEqual(len(line), SCAN_LIMIT)
         start = time.monotonic()
         status, reply, calls, err = scan(line, run=False)
         elapsed = time.monotonic() - start
         self.assertEqual(status, 0)
         self.assertEqual(reply.count("_cljsh_arg"), 40)
         self.assertLess(elapsed, 1.0)
+
+    def test_longer_text_is_untouched(self):
+        line = "show (f 1) " + "x" * (SCAN_LIMIT - 11)
+        self.assertEqual(len(line), SCAN_LIMIT)
+        self.assertEqual(scan(line, run=False)[0], 0)
+        self.assertEqual(scan(line + "y", run=False)[:2], (1, line + "y"))
+        # PREFIX counts: it is scanned too.
+        self.assertEqual(scan("show (f 1)", prefix="x" * (SCAN_LIMIT - 10) + "\n",
+                              run=False)[:2], (1, "show (f 1)"))
 
 
 class SpliceTests(unittest.TestCase):

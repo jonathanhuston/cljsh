@@ -10,6 +10,17 @@
 # _cljsh_i; the helpers below share both (and _cljsh_n, the length) with
 # _cljsh_inline_rewrite through zsh's dynamic scoping. Each helper starts at the cursor,
 # moves it past what it consumed, and returns 1 when the text cannot be followed.
+#
+# Whitespace is what zsh's own lexer separates words at: space, tab and newline, the
+# class [$' \t\n'] below. A carriage return, a no-break space and the like are word
+# characters to zsh (and [[:space:]] to the C library). A backslash-newline is nothing
+# to zsh. Every loop moves the cursor on each pass or gives up, so no text can hang the
+# prompt; text longer than _cljsh_scan_limit is not scanned at all.
+
+# PREFIX and TEXT together longer than this many characters are left untouched: the scan
+# of 1000 characters takes under 0.05 s at worst on an Apple-silicon Mac (see the stage-two fix
+# report), and the time grows faster than the length.
+typeset -gi _cljsh_scan_limit=1000
 
 # _cljsh_inline_rewrite PREFIX TEXT
 #   PREFIX is what zsh has already accepted of an unfinished command, or empty. Sets
@@ -25,23 +36,34 @@ _cljsh_inline_rewrite() {
 
   typeset -g REPLY=$2
   # Without globbing, a parenthesised argument such as `(a b)` is valid literal text.
-  [[ -n $2 ]] && (( _cljsh_glob )) || return 1
+  [[ -n $2 ]] && (( _cljsh_glob && $#1 + $#2 <= _cljsh_scan_limit )) || return 1
   local _cljsh_s=$1$2 _cljsh_state=cmd _cljsh_w _cljsh_f _cljsh_out _cljsh_q
   local -a _cljsh_c _cljsh_forms
   _cljsh_c=("${(@s::)_cljsh_s}")
   local -i _cljsh_n=$#_cljsh_c _cljsh_i=1 _cljsh_p=$#1 _cljsh_depth=0 _cljsh_e _cljsh_k
+  local -i _cljsh_last=0
   # _cljsh_state: cmd (a command word comes next), arg (in argument position),
   # none (no forms until the next separator), fnkw (after `function`: names, `()` or
   # the body's `{` come next) or fnhead (after a function head's `()`: `{` comes next).
 
   while (( _cljsh_i <= _cljsh_n )); do
+    # Each pass consumes something; one that did not would repeat for ever.
+    (( _cljsh_i > _cljsh_last )) || return 1
+    _cljsh_last=_cljsh_i
     if [[ $_cljsh_state == fn* ]]; then
       _cljsh_fnhead || return 1
       continue
     fi
     case $_cljsh_c[_cljsh_i] in
-      ([[:blank:]])
+      ([$' \t'])
         (( _cljsh_i++ )) ;;
+      ('\')
+        if [[ $_cljsh_c[_cljsh_i+1] == $'\n' ]]; then
+          (( _cljsh_i += 2 ))                # a backslash-newline: nothing
+        else
+          _cljsh_word || return 1
+          _cljsh_command_word || return 1
+        fi ;;
       ($'\n'|';'|'|')
         _cljsh_state=cmd; (( _cljsh_i++ )) ;;
       ('&')
@@ -75,13 +97,13 @@ _cljsh_inline_rewrite() {
           fi
           continue
         fi
-        if [[ $_cljsh_state == arg && $_cljsh_c[_cljsh_i-1] == [[:space:]] ]]; then
+        if [[ $_cljsh_state == arg && $_cljsh_c[_cljsh_i-1] == [$' \t\n'] ]]; then
           _cljsh_clj || return 1
           _cljsh_f=${(j::)_cljsh_c[_cljsh_i,_cljsh_e]}
           # Without whitespace that zsh sees unquoted, it may be a zsh pattern: it is a
           # form only if it holds no glob character and no zsh quoting (`("a b")`,
           # `(x|'a b')`, `(a\ b)` and `('x')` are patterns for files).
-          if [[ $_cljsh_c[_cljsh_e+1] == (|[[:space:]]|[\;\|\&\)\<\>]) && $_cljsh_f != '()' ]] &&
+          if [[ $_cljsh_c[_cljsh_e+1] == (|[$' \t\n']|[\;\|\&\)\<\>]) && $_cljsh_f != '()' ]] &&
              { _cljsh_bare_space || [[ $_cljsh_f != *[\|\*\?\[\~\^\#\<\'\"\\]* ]] }; then
             (( _cljsh_i > _cljsh_p )) && _cljsh_forms+=($_cljsh_i $_cljsh_e)
             _cljsh_i=_cljsh_e+1
@@ -103,29 +125,7 @@ _cljsh_inline_rewrite() {
         fi ;;
       (*)
         _cljsh_word || return 1
-        [[ $_cljsh_state == cmd ]] || continue
-        case $_cljsh_w in
-          ([[:alpha:]_][[:alnum:]_]#(|\[*\])(|+)=*) ;;      # a prefix assignment
-          (if|then|else|elif|while|until|do|time|\!|coproc|\{|nocorrect) ;;
-          (for|foreach|select|case|repeat|fi|done|esac|\}|noglob)
-            _cljsh_state=none ;;
-          (function)
-            _cljsh_state=fnkw ;;
-          (*\(\))                                         # f() {
-            _cljsh_state=fnhead ;;
-          (\[\[)
-            _cljsh_cond || return 1
-            _cljsh_state=none ;;
-          (<->|\{[[:alpha:]_][[:alnum:]_]#\})                # 2>file, {fd}>file
-            [[ $_cljsh_c[_cljsh_i] == [\<\>] ]] || _cljsh_state=arg ;;
-          (*)
-            # An alias such as `find='noglob find'` makes parentheses literal too.
-            if (( ${${(z)aliases[$_cljsh_w]}[(Ie)noglob]} )); then
-              _cljsh_state=none
-            else
-              _cljsh_state=arg
-            fi ;;
-        esac ;;
+        _cljsh_command_word || return 1 ;;
     esac
   done
 
@@ -141,6 +141,41 @@ _cljsh_inline_rewrite() {
   done
   _cljsh_out+=${(j::)_cljsh_c[_cljsh_i,_cljsh_n]}
   typeset -g REPLY=$_cljsh_out
+  return 0
+}
+
+# After a word _cljsh_word has just read into _cljsh_w: if it is the command word (state
+# cmd), sets the state for what follows it.
+_cljsh_command_word() {
+  [[ $_cljsh_state == cmd ]] || return 0
+  case $_cljsh_w in
+    ([[:alpha:]_][[:alnum:]_]#(|\[*\])(|+)=*) ;;      # a prefix assignment
+    (if|then|else|elif|while|until|do|time|\!|coproc|\{|nocorrect) ;;
+    (for|foreach|select|case|repeat|fi|done|esac|\}|noglob)
+      _cljsh_state=none ;;
+    (function)
+      _cljsh_state=fnkw ;;
+    (*\(\))                                         # f() {
+      _cljsh_state=fnhead ;;
+    (\[\[)
+      _cljsh_cond || return 1
+      _cljsh_state=none ;;
+    (<->|\{[[:alpha:]_][[:alnum:]_]#\})                # 2>file, {fd}>file
+      [[ $_cljsh_c[_cljsh_i] == [\<\>] ]] || _cljsh_state=arg ;;
+    (*)
+      # An alias such as `find='noglob find'` makes parentheses literal too, and one
+      # that ends in a reserved word or precommand modifier (`t=time`), or in a space,
+      # puts the next word in command position or expands it as an alias: such a
+      # command is left alone.
+      local -a _cljsh_alias
+      _cljsh_alias=(${(z)aliases[$_cljsh_w]})
+      if (( ${_cljsh_alias[(Ie)noglob]} )) || [[ $aliases[$_cljsh_w] == *[$' \t\n'] ||
+           $_cljsh_alias[-1] == (if|then|else|elif|while|until|do|time|\!|coproc|\{|nocorrect|builtin|command|exec|-) ]]; then
+        _cljsh_state=none
+      else
+        _cljsh_state=arg
+      fi ;;
+  esac
   return 0
 }
 
@@ -208,7 +243,7 @@ _cljsh_bare_space() {
   local quote=
   while (( j <= _cljsh_e )); do
     case $quote$_cljsh_c[j] in
-      ([[:space:]]) return 0 ;;
+      ([$' \t\n']) return 0 ;;
       ('\'|'"\'|"\$'\\") (( j++ )) ;;            # an escape, outside or in "…", $'…'
       ("'"|'"') quote=$_cljsh_c[j] ;;
       ('$')
@@ -227,7 +262,7 @@ _cljsh_word() {
   local -i st
   while (( _cljsh_i <= _cljsh_n )); do
     case $_cljsh_c[_cljsh_i] in
-      ([[:space:]]|[\;\&\|\)])
+      ([$' \t\n']|[\;\&\|\)])
         break ;;
       ([\<\>])
         [[ $_cljsh_c[_cljsh_i+1] == '(' ]] || break
@@ -325,7 +360,7 @@ _cljsh_group() {
         [[ $_cljsh_c[_cljsh_i+1] == '<' ]] && return 1
         (( _cljsh_i++ )) ;;
       ('#')
-        [[ $_cljsh_c[_cljsh_i-1] == [[:space:]] ]] && return 1
+        [[ $_cljsh_c[_cljsh_i-1] == [$' \t\n'] ]] && return 1
         (( _cljsh_i++ )) ;;
       (*)
         _cljsh_skip
@@ -345,12 +380,12 @@ _cljsh_group() {
 # scanned as ordinary commands. Fails on anything else (a parenthesised body
 # `f () ( … )`, a body without braces `f () cmd`), so the text stays untouched.
 _cljsh_fnhead() {
-  while [[ $_cljsh_c[_cljsh_i] == [[:space:]] ]]; do
+  while [[ $_cljsh_c[_cljsh_i] == [$' \t\n'] ]]; do
     [[ $_cljsh_state == fnkw && $_cljsh_c[_cljsh_i] == $'\n' ]] && return 1
     (( _cljsh_i++ ))
   done
   (( _cljsh_i <= _cljsh_n )) || return 0
-  if [[ $_cljsh_c[_cljsh_i] == '{' && $_cljsh_c[_cljsh_i+1] == ([[:space:]]|) ]]; then
+  if [[ $_cljsh_c[_cljsh_i] == '{' && $_cljsh_c[_cljsh_i+1] == ([$' \t\n']|) ]]; then
     (( _cljsh_i++ ))
     _cljsh_state=cmd
     return 0
@@ -370,7 +405,15 @@ _cljsh_redirect() {
     [[ $_cljsh_c[_cljsh_i] == '<' && $_cljsh_c[_cljsh_i+1] == '<' ]] && return 1  # <<, <<<
     (( _cljsh_i++ ))
   done
-  while [[ $_cljsh_c[_cljsh_i] == [[:blank:]] ]]; do (( _cljsh_i++ )); done
+  while true; do
+    if [[ $_cljsh_c[_cljsh_i] == [$' \t'] ]]; then
+      (( _cljsh_i++ ))
+    elif [[ $_cljsh_c[_cljsh_i] == '\' && $_cljsh_c[_cljsh_i+1] == $'\n' ]]; then
+      (( _cljsh_i += 2 ))
+    else
+      break
+    fi
+  done
   _cljsh_word
 }
 
@@ -378,10 +421,11 @@ _cljsh_redirect() {
 _cljsh_cond() {
   while (( _cljsh_i <= _cljsh_n )); do
     case $_cljsh_c[_cljsh_i] in
-      ([[:space:]]|[\(\)\|\&\;\<\>])
+      ([$' \t\n']|[\(\)\|\&\;\<\>])
         (( _cljsh_i++ )) ;;
       (*)
         _cljsh_word || return 1
+        [[ -n $_cljsh_w ]] || return 1
         [[ $_cljsh_w == ']]' ]] && return 0 ;;
     esac
   done
