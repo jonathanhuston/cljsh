@@ -67,10 +67,21 @@ A word of the command line is treated as a Clojure form when all of these hold:
 - its matching `)`, found by Clojure's rules (strings, character literals such as `\)`,
   nested `[]` `{}` `()`), is the end of the word: followed by whitespace, the end of the
   line, or a shell operator character (`; | & ) < >`);
-- it is not `()`, and if it contains no whitespace it also contains none of the glob
-  characters `| * ? [ ~ ^ # <`. So `(now)` is a form, while `(foo|bar)` and `(*.txt)`
-  stay zsh patterns. Anything followed directly by more text, such as `(foo|bar)*.txt` or
-  `*(.)`, is never a form.
+- it is not `()`, and if it contains no whitespace that zsh would see unquoted (outside
+  `'…'`, `"…"` and `$'…'`, and not after a backslash) it also contains none of the glob
+  characters `| * ? [ ~ ^ # <` and no quote character or backslash. So `(now)` is a form,
+  while `(foo|bar)`, `(*.txt)`, `(foo|"bar baz")` and `("bar baz")` stay zsh patterns.
+  Anything followed directly by more text, such as `(foo|bar)*.txt` or `*(.)`, is never a
+  form.
+
+Found while building (2026-11-29) and decided in favour of leaving lines alone:
+
+- with `setopt noglob`, and for a command run through `noglob` (directly or by an alias),
+  a parenthesised word is already a valid literal argument, so nothing is rewritten;
+- a redirection's target is never a form;
+- a `#` comment (with `interactivecomments`) hides forms up to the end of its line;
+- a line with a here-document, or with `case` or a comment inside `$(…)` or a
+  parenthesised group, is left untouched as a whole.
 
 zsh treats a Clojure quote (`'x`) as the start of a string, so the plugin finds the end
 of each form itself and does not rely on zsh's tokenizer for that.
