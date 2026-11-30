@@ -182,9 +182,12 @@ Forms as arguments:
   `hist_ignore_dups` alone does not, so such a line typed twice in a row gives two entries.
 - The typed line stays on screen because cljsh's `zle-line-finish` hook runs after the
   others: each time a line starts, cljsh moves its hook back to the end of those added with
-  `add-zle-hook-widget`. A hook added while the line is being edited, or a plugin that
-  replaces the `zle-line-finish` widget itself (`zle -N`) after cljsh is loaded, can still
-  redraw that line as the rewritten text. The command runs as typed either way.
+  `add-zle-hook-widget`. A hook added while the line is being edited can still redraw that
+  line as the rewritten text; the command runs correctly all the same. A plugin that
+  replaces the `zle-line-init` or `zle-line-finish` widget itself (`zle -N`) after cljsh is
+  loaded can bring that redraw back for every line, and replacing `zle-line-finish` without
+  chaining to the previous widget stops inline forms from being evaluated at all. Loading
+  cljsh last, as the install line does, avoids both.
 - An INT trap of yours (`TRAPINT`, `trap … INT`) can let the rest of the line run after a
   form failed in a pipeline segment or a subshell, since abandoning the line then takes an
   interrupt; so does `setopt no_monitor`, without which a foreground segment cannot be told

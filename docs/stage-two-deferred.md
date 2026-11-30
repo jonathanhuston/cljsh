@@ -39,6 +39,17 @@ These were weighed and left as they are; the README states each as a limit.
 - The README says the rest of the line is abandoned "wherever" a failed form is. A form
   reached inside a `$(…)` the user typed only ends that substitution.
 
+- The hook order is repaired from `zle-line-init`. If a plugin loaded after cljsh replaces
+  the `zle-line-init` widget with a plain `zle -N`, or an earlier line-init hook returns
+  non-zero, the repair does not run, and a line-finish hook added later (powerlevel10k's is
+  added at the first prompt) redraws the rewritten text again. Calling the same repair at
+  the top of `_cljsh_line_finish` would fix the order from the next line on.
+- Registering a line-init hook turns `zle-line-init` into `add-zle-hook-widget`'s
+  dispatcher, so a plain `zle-line-init` widget defined before cljsh now runs before
+  powerlevel10k's line-init logic instead of being wrapped by it.
+- No bare-harness test covers powerlevel10k's exact redraw pattern (`zle .reset-prompt`
+  followed by `zle -R`); only the real-configuration tests do.
+
 ## Clojure side
 
 - In argument style every top-level form's value is encoded, not only the last. A form
