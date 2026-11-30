@@ -312,17 +312,23 @@ class InlineTests(unittest.TestCase):
         finally:
             self.run_line("unsetopt hist_ignore_space", [])
 
-    def test_hist_ignore_dups(self):
+    def test_repeated_line_with_hist_ignore_all_dups(self):
+        # The repeat replaces the earlier entry, and the up arrow brings back the typed
+        # line, not the rewritten one. (hist_ignore_dups alone does not apply: see the
+        # README.)
         z = self.z
         try:
-            self.run_line("setopt hist_ignore_dups", [])
+            self.run_line("setopt hist_ignore_all_dups", [])
             self.run_line("argshow (+ 1 2)", ['n=1 "3"'])
             self.run_line("argshow (+ 1 2)", ['n=1 "3"'])
-            self.run_line("fc -ln -3", ["setopt hist_ignore_dups", "argshow (+ 1 2)"])
+            z.send(UP)
+            z._wait(lambda: z.screen.lines()[z.screen.r] == "ZSH> argshow (+ 1 2)",
+                    "the typed line recalled", 5)
+            z.send("\x03"); z.wait_for_prompt()
+            self.run_line("fc -ln -3", ["setopt hist_ignore_all_dups", "argshow (+ 1 2)"])
             self.assertEqual(1, len(re.findall(r"(?m)^argshow \(\+ 1 2\)$", z.text())), z._dump())
         finally:
-            self.run_line("unsetopt hist_ignore_dups", [])
-
+            self.run_line("unsetopt hist_ignore_all_dups", [])
 
 class InlineLifecycleTests(unittest.TestCase):
     def test_first_use_is_an_inline_form(self):

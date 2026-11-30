@@ -661,24 +661,19 @@ _cljsh_line_finish() {
 # The rewritten line is kept out (status 1), but zsh keeps it as the newest
 # entry until the next history entry is made, so the typed text is added by
 # _cljsh_precmd, after the command: that also drops the rewritten line.
-# print -s does not apply hist_ignore_dups, so a typed text equal to the one
-# added for the line before is skipped here (_cljsh_last_typed; any line zsh
-# adds itself comes between and clears it).
+# The entry must be added even when it repeats the one before: print -s also
+# drops the rewritten line, which would otherwise be the newest entry, on the
+# up arrow. print -s applies hist_ignore_all_dups but not hist_ignore_dups,
+# and zsh 5.9 offers no way to remove the earlier copy.
 _cljsh_addhistory() {
-  local -i _cljsh_ignore_space=0 _cljsh_ignore_dups=0 _cljsh_was_rewritten=$_cljsh_rewritten
+  local -i _cljsh_ignore_space=0 _cljsh_was_rewritten=$_cljsh_rewritten
   [[ -o hist_ignore_space ]] && _cljsh_ignore_space=1
-  [[ -o hist_ignore_dups || -o hist_ignore_all_dups ]] && _cljsh_ignore_dups=1
   emulate -L zsh
   local _cljsh_text=${(F)_cljsh_typed}
   _cljsh_forget_typed
-  if (( ! _cljsh_was_rewritten )); then
-    typeset -g _cljsh_last_typed=
-    return 0
-  fi
-  if [[ $_cljsh_text == ' '* ]] && (( _cljsh_ignore_space )); then
-    typeset -g _cljsh_last_typed=
-  elif [[ $_cljsh_text != "${_cljsh_last_typed-}" ]] || (( ! _cljsh_ignore_dups )); then
-    typeset -g _cljsh_history_due=$_cljsh_text _cljsh_last_typed=$_cljsh_text
+  (( _cljsh_was_rewritten )) || return 0
+  if [[ $_cljsh_text != ' '* ]] || (( ! _cljsh_ignore_space )); then
+    typeset -g _cljsh_history_due=$_cljsh_text
   fi
   return 1
 }

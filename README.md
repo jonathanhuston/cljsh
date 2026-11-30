@@ -178,8 +178,8 @@ Forms as arguments:
   that replaces the shell (`exec …`) gets none. With `share_history` or
   `inc_append_history` the entry reaches the history file (and, with `share_history`, other
   tabs) with this tab's next command, or when the shell exits; without them, as every entry
-  does, when the shell exits. `hist_ignore_dups` drops a line with a form that repeats the
-  line just before it.
+  does, when the shell exits. `hist_ignore_all_dups` applies to lines with a form;
+  `hist_ignore_dups` alone does not, so such a line typed twice in a row gives two entries.
 - An INT trap of yours (`TRAPINT`, `trap … INT`) can let the rest of the line run after a
   form failed in a pipeline segment or a subshell, since abandoning the line then takes an
   interrupt. The command with the failed form still never runs.
