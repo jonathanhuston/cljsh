@@ -600,10 +600,12 @@ _cljsh_evaluate() {
 # the expansion of the command's arguments fails, so the command never runs
 # (no signal involved, so no trap can change that). zsh then abandons the rest
 # of the line when the interactive shell is the one expanding; a pipeline
-# segment or a subshell only ends, so when it belongs to the terminal's
-# foreground job the interactive shell is sent SIGINT to abandon the line too,
-# as Ctrl-C would. A background job only ends: an interrupt would throw away
-# what the user is typing at the prompt.
+# segment or a subshell only ends, so when it is the terminal's foreground
+# job (its own process group, the terminal's, not the shell's) the interactive
+# shell is sent SIGINT to abandon the line too, as Ctrl-C would. A background
+# job only ends: an interrupt would throw away what the user is typing at the
+# prompt. (Without job control nothing tells the two apart, so only the
+# failed part ends.)
 _cljsh_arg() {
   if _cljsh_evaluate A "$1"; then
     print -rn -- .
@@ -612,10 +614,21 @@ _cljsh_arg() {
   local -i _cljsh_status=$?
   emulate -L zsh
   if [[ $sysparams[ppid] != $$ ]]; then
-    local -a _cljsh_groups
-    _cljsh_groups=(${=$(ps -o pgid= -o tpgid= -p $sysparams[pid] 2>/dev/null)})
-    if [[ $#_cljsh_groups == 2 && $_cljsh_groups[1] == <1-> &&
-          $_cljsh_groups[1] == $_cljsh_groups[2] ]]; then
+    # pid, process group and terminal's foreground group of this process and
+    # of the interactive shell. (Inside $(…), sysparams[pid] would be ps's own
+    # subshell.)
+    local _cljsh_me=$sysparams[pid]
+    local -a _cljsh_ps
+    _cljsh_ps=(${=$(ps -o pid= -o pgid= -o tpgid= -p $_cljsh_me -p $$ 2>/dev/null)})
+    local -A _cljsh_pgid _cljsh_tpgid
+    local -i _cljsh_k
+    for (( _cljsh_k = 1; _cljsh_k + 2 <= $#_cljsh_ps; _cljsh_k += 3 )); do
+      _cljsh_pgid[$_cljsh_ps[_cljsh_k]]=$_cljsh_ps[_cljsh_k+1]
+      _cljsh_tpgid[$_cljsh_ps[_cljsh_k]]=$_cljsh_ps[_cljsh_k+2]
+    done
+    local _cljsh_mine=${_cljsh_pgid[$_cljsh_me]-}
+    if [[ $_cljsh_mine == <1-> && $_cljsh_mine == ${_cljsh_tpgid[$_cljsh_me]-} &&
+          $_cljsh_mine != ${_cljsh_pgid[$$]-} ]]; then
       kill -INT $$ 2>/dev/null
     fi
   fi

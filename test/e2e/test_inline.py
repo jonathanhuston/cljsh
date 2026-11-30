@@ -160,16 +160,26 @@ class InlineTests(unittest.TestCase):
         self.assert_failure_shown()
 
     def test_failed_form_in_the_background(self):
-        # Only the job stops: what is being typed at the prompt meanwhile is kept.
+        # Only the job stops: what is being typed at the prompt meanwhile is kept, also
+        # without job control, where the job is in the shell's own process group.
         z = self.z
-        z.send("argshow b (do (Thread/sleep 1500) (/ 1 0)) &\r"); z.wait_for_prompt()
-        z.send("echo typed-meanwhile")
-        z.wait_for("Divide by zero", timeout=10)
-        z.pump(1)
-        z.send("\r")
-        z.wait_for_match(line("typed-meanwhile")); z.wait_for_prompt()
-        self.assert_no_line(r"(?m)^n=")
-        self.assertNotIn("_cljsh_arg", z.text())
+        for setup, undo in (("", ""), ("setopt no_monitor", "setopt monitor")):
+            with self.subTest(setup=setup):
+                z.clear()
+                try:
+                    if setup:
+                        self.run_line(setup, [])
+                    z.send("argshow b (do (Thread/sleep 1500) (/ 1 0)) &\r"); z.wait_for_prompt()
+                    z.send("echo typed-meanwhile")
+                    z.wait_for("Divide by zero", timeout=10)
+                    z.pump(1)
+                    z.send("\r")
+                    z.wait_for_match(line("typed-meanwhile")); z.wait_for_prompt()
+                    self.assert_no_line(r"(?m)^n=")
+                    self.assertNotIn("_cljsh_arg", z.text())
+                finally:
+                    if undo:
+                        self.run_line(undo, [])
 
     def test_failed_form_under_int_traps(self):
         # No INT trap lets the command run: its expansion fails without a signal.

@@ -182,7 +182,8 @@ Forms as arguments:
   `hist_ignore_dups` alone does not, so such a line typed twice in a row gives two entries.
 - An INT trap of yours (`TRAPINT`, `trap … INT`) can let the rest of the line run after a
   form failed in a pipeline segment or a subshell, since abandoning the line then takes an
-  interrupt. The command with the failed form still never runs.
+  interrupt; so does `setopt no_monitor`, without which a foreground segment cannot be told
+  from a background job. The command with the failed form still never runs.
 
 ## Tests
 
