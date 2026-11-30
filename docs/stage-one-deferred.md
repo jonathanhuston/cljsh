@@ -10,17 +10,22 @@ not listed. Saved from the build ledger before it was deleted.
   `src/cljsh/server.clj` duplicate the channel, writer, reader and guard setup. Extract it
   when stage two first touches the `E` path. `server.clj` is over 400 lines; the connection
   plumbing could move to its own namespace at the same time.
+  Stage two: remains; the `A` frame shares `eval-connection!` with `E`, the visit path is apart.
 - **Process-global shell context.** `cljsh.shell/context` is one per process, so two
   simultaneous connections (a visit plus a background `cljsh-eval`) race on cwd and
   environment. Inherent to one process per tab; matters more once mixing makes concurrent
   use likelier.
+  Stage two: remains, now listed in the README's limits (overlapping inline forms).
 - **Session write-back.** With the session lock removed, two evaluations that persist
   bindings at the same instant could interleave their write-backs.
+  Stage two: remains; inline forms (`A`) do not persist bindings, so they add no writer.
 - **The JVM stays in the last visit's directory** (`src/cljsh/shell.clj`). This can block
   ejecting a volume until the next visit elsewhere.
+  Stage two: remains; an inline form also moves it, to the directory of its command.
 - **Watchdog and `exec`.** The server watches its shell's pid. After `exec ssh` or
   `exec tmux` that pid is alive but no longer zsh, so the server lives until that program
   exits.
+  Stage two: remains.
 
 ## Protocol (`src/cljsh/protocol.clj`)
 

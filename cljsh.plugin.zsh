@@ -13,7 +13,7 @@ autoload -Uz add-zsh-hook
 typeset -g CLJSH_HOME=${${(%):-%x}:A:h}
 typeset -g _cljsh_pid _cljsh_sock
 
-source $CLJSH_HOME/cljsh-inline.zsh || return 1
+source "$CLJSH_HOME/cljsh-inline.zsh" || return 1
 
 # ---------------------------------------------------------------- messages
 
@@ -626,7 +626,7 @@ _cljsh_line_finish() {
     _cljsh_forget_typed
   fi
   _cljsh_typed+=("$BUFFER")
-  if [[ $CLJSH_INLINE != 0 && $BUFFER == *[[:space:]]\(* ]] &&
+  if [[ ${CLJSH_INLINE-} != 0 && $BUFFER == *[[:space:]]\(* ]] &&
      _cljsh_inline_rewrite "$PREBUFFER" "$BUFFER"; then
     _cljsh_rewritten=1
     zle -I

@@ -18,6 +18,9 @@ PROMPT_TOP = r"(\S )?{}( {{2,}}\S.*)?"
 
 _marks = itertools.count()
 
+# Prints its argument count, then each argument double-quoted, joined by |.
+ARGSHOW = "argshow() { print -r -- \"n=$# ${(j:|:)${(@qqq)@}}\" }\r"
+
 
 def tearDownModule():
     left = leftover_servers()
@@ -58,6 +61,7 @@ class RealConfigTests(unittest.TestCase):
             form_slow(cls.z, "+ 0 0)", "=> ")
             cls.z.wait_for_match(r"(?m)^0$")
             cls.z.wait_for_prompt()
+            cls.z.send(ARGSHOW); cls.z.wait_for_prompt()
         except BaseException:
             cls.z.close()
             raise
@@ -78,6 +82,13 @@ class RealConfigTests(unittest.TestCase):
     def echo(self, text):
         """Run echo text in zsh and wait for its output and the next prompt."""
         self.z.send(f"echo {text}\r"); self.z.wait_for_match(line(text)); self.z.wait_for_prompt()
+
+    def run_line(self, typed, expected):
+        """Type a line and Enter, wait for each expected whole line, then the prompt."""
+        self.z.send(typed + "\r")
+        for e in expected:
+            self.z.wait_for_match(line(e))
+        self.z.wait_for_prompt()
 
     def test_results_visible_and_prompt_follows_cd(self):
         z = self.z
@@ -139,6 +150,61 @@ class RealConfigTests(unittest.TestCase):
         z.send("\x05\r"); z.wait_for_match(line("suggested-cmd-1")); z.wait_for_prompt()
         # A command typed in full is run as typed.
         self.echo("typed-after-visit")
+
+    def test_inline_form_runs_and_line_stays(self):
+        z = self.z
+        typed = "argshow a (+ 1234 5555) leg"
+        self.run_line(typed, ['n=3 "a"|"6789"|"leg"'])
+        # The transient prompt leaves "❯ " before the typed line, unchanged.
+        self.assertEqual(1, sum(ln.endswith(typed) for ln in z.screen.lines()), z._dump())
+        self.assertRegex(z.text(), r"(?m)^❯ " + re.escape(typed) + "$")
+        self.assertNotIn("_cljsh_arg", z.text())
+
+    def test_inline_history_is_the_typed_line(self):
+        z = self.z
+        self.run_line("argshow f (+ 2 2)", ['n=2 "f"|"4"'])
+        self.run_line("fc -ln -1", ["argshow f (+ 2 2)"])
+        self.assertNotIn("_cljsh_arg", z.text())
+
+    def test_inline_history_file(self):
+        z = self.z
+        histfile = os.path.join(z.dir, "zdot", ".zsh_history")
+        self.run_line("argshow h (+ 1 2)", ['n=2 "h"|"3"'])
+        # The typed line is added to history after its command; under share_history
+        # it reaches the file with the next entry (or when the shell exits).
+        self.echo("after-inline-history")
+        with open(histfile, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+        # An entry is the text after ": <start>:<elapsed>;" with extended_history.
+        entries = [re.sub(r"^: \d+:\d+;", "", ln) for ln in text.split("\n")]
+        self.assertIn("argshow h (+ 1 2)", entries, text)
+        self.assertNotIn("_cljsh_arg", text)
+
+    def test_inline_failure_stops_the_line(self):
+        z = self.z
+        z.send("argshow x (/ 1 0); echo also-not-run\r")
+        z.wait_for_match(line("Divide by zero")); z.wait_for_prompt()
+        self.assertIsNone(re.search(r"(?m)^n=", z.text()), z._dump())
+        self.assertIsNone(re.search(r"(?m)^also-not-run$", z.text()), z._dump())
+        lines = self.shown()
+        self.assertRegex(lines[-2], "^" + PROMPT_TOP.format("~") + "$")
+        self.assertRegex(lines[-1], r"^❯( {2,}\S.*)?$")
+
+    def test_glob_still_works(self):
+        z = self.z
+        d = os.path.join(z.dir, "globs")
+        os.mkdir(d)
+        open(os.path.join(d, "foo.txt"), "w").close()
+        try:
+            self.run_line(f"builtin cd -q {d}", [])
+            self.run_line("print -l (foo|bar)*.txt", ["foo.txt"])
+        finally:
+            self.run_line("builtin cd -q ~", [])
+
+    def test_plain_line_unchanged(self):
+        z = self.z
+        self.run_line("echo plain-after-inline", ["plain-after-inline"])
+        self.assertEqual(1, len(re.findall(line("plain-after-inline"), z.text())), z._dump())
 
 
 if __name__ == "__main__":

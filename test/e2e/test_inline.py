@@ -113,8 +113,12 @@ class InlineTests(unittest.TestCase):
     def test_failed_form_in_pipeline_and_background(self):
         z = self.z
         self.run_line("argshow p (/ 1 0) | cat; echo after-pipe", ["after-pipe"])
+        self.assertIn("Divide by zero", z.text())
+        z.clear()
         z.send("argshow b (/ 1 0) &\r"); z.wait_for_prompt()
         z.pump(2)
+        # The background job's form failed with its message shown.
+        self.assertIn("Divide by zero", z.text())
         self.run_line("echo alive", ["alive"])
         self.assert_no_line(r"(?m)^n=")
 
@@ -195,6 +199,21 @@ class InlineTests(unittest.TestCase):
             self.assert_no_line(r"(?m)^ksh-not-run$")
         finally:
             self.run_line("unsetopt ksh_arrays", [])
+
+    def test_under_nounset(self):
+        z = self.z
+        try:
+            self.run_line("setopt nounset; unset CLJSH_INLINE", [])
+            z.clear()
+            self.run_line("argshow (+ 1 2)", ['n=1 "3"'])
+            self.run_line("fc -ln -1", ["argshow (+ 1 2)"])
+            z.send("argshow (/ 1 0); echo nounset-not-run\r"); z.wait_for("Divide by zero"); z.wait_for_prompt()
+            self.run_line("echo nounset-alive", ["nounset-alive"])
+            self.assert_no_line(r"(?m)^nounset-not-run$")
+            self.assertNotIn("parameter not set", z.text())
+            self.assertNotIn("_cljsh_arg", z.text())
+        finally:
+            self.run_line("unsetopt nounset", [])
 
     def test_hist_ignore_space(self):
         z = self.z

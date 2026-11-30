@@ -40,11 +40,61 @@ and its value passed as a quoted word, a sequence as several words (`(sh echo (+
 `cljsh-eval '(+ 1 2)'` evaluates in the tab's process without the editor.
 
 - **Leaving a line** without evaluating it: Ctrl-C, Ctrl-D, Enter on a blank line, or
-  Backspace when the line holds only the `(`.
+  Backspace when the line holds only the `(`. While you edit, Ctrl-C is a key read in order
+  with the others, so keys typed before the editor appears are handled as typed, and
+  Ctrl-V Ctrl-C inserts a literal `^C`.
 - **Ctrl-C** during an evaluation interrupts it; during a shell command it ends the command
-  and the evaluation around it. If the evaluation ignores it (a tight loop), a second Ctrl-C
+  and the evaluation around it. One typed after Enter, before the evaluation has started,
+  cancels it (`Interrupted.`). If the evaluation ignores it (a tight loop), a second Ctrl-C
   a second or more later kills the tab's process: its definitions are lost, and the next `(`
   starts a fresh one.
+
+## Forms as arguments
+
+A Clojure form can be an argument of any zsh command typed at the prompt:
+
+    invoice (+ 1234 5555) leg          # runs: invoice 6789 leg
+
+The form is evaluated in the tab's Clojure process, so definitions from `(` lines are there.
+A word counts as a form when it is a whole word in argument position (after the command
+word, not an assignment's value or a redirection's target) that starts with `(` after a
+space and ends at its matching `)`, found by Clojure's rules for strings and characters. A
+parenthesised word with no space inside that holds a glob character or a quote (`(foo|bar)`,
+`(*.txt)`, `("a b")`), and anything with text right after it (`(foo|bar)*.txt`, `*(.)`),
+stays a zsh pattern. One valid zsh line changes meaning: `ls (README)`, a pattern matching
+the file `README`, is now a call of `README`. To pass parentheses literally, quote or escape
+them as in plain zsh: `'(+ 1 2)'`, `\(x\)`.
+
+| The form returns | The command receives |
+|---|---|
+| a string | that string as one argument, exactly (spaces, newlines, glob characters, the empty string) |
+| `nil` | no argument |
+| any other single value (number, keyword, symbol, boolean, character, file, path, object) | one argument: its `str` |
+| a vector, list, sequence or set | one argument per element, by these rules; a nested collection or map element as its `pr-str` |
+| a map | one argument: its `pr-str` |
+
+What the form prints goes to the terminal, not into the arguments. A form is evaluated when
+its command runs, not when Enter is pressed, so
+`cd reports && invoice (count (sh-lines ls)) leg` counts the files in `reports`, and
+`for f in *.txt; do echo (count $f); done` evaluates once per file. It runs in a subshell,
+so `(cd …)` or `(setenv …)` inside one does not change your shell; use a `(` line for that.
+If a form throws, its error is shown and the rest of the line is abandoned, as with Ctrl-C:
+nothing after it runs, and its command never runs with an argument missing. Ctrl-C during a
+slow form interrupts it the same way. The line on screen and in history is the one you typed.
+
+## zsh variables
+
+In Clojure code (inline forms, `(` lines and `cljsh-eval`), `$name` reads the zsh variable
+`name`, as `(getvar "name")` does. A scalar is a string, an integer or float a number, an
+array a vector of strings, an associative array a map of strings, so `$path` is a vector and
+`$PATH` a string. A variable that is not set is `nil`: `(or $EDITOR "vi")`. One declared but
+not assigned (`typeset x`, `local x`) is set, to `""` (an integer to `0`, an array to `[]`),
+unless the option `typeset_to_unset` is on. Unexported variables, function locals and loop
+variables are seen: the value comes from the shell running the code. A `$name` that is a
+Clojure var or local keeps that meaning, and inside the `sh` forms `$name` is left for zsh to
+expand. Each `$name` is read once per top-level form, before it runs: a function defined with
+`$name` in its body keeps the value from when it was defined, while `(getvar "name")` in the
+body reads it at each call. `$REPLY` is not reliable, since cljsh uses that variable itself.
 
 ## Settings
 
@@ -55,6 +105,7 @@ and its value passed as a quoted word, a sequence as several words (`(sh echo (+
   computations; leave it out of your own value to trade back.
 - `CLJSH_START_TIMEOUT` is how many seconds to wait for the process to start (default 30).
 - `CLJSH_RC` names the startup file (default `~/.cljshrc`).
+- `CLJSH_INLINE=0` turns forms as arguments off; it is read at each Enter.
 
 `~/.cljshrc` is Clojure loaded into `user` when the process starts. What it prints, and any
 error, shows at the start of the first line; `sh`, `cd` and `setenv` in it throw (no shell is
@@ -78,6 +129,32 @@ network access to fetch it). History: `${XDG_STATE_HOME:-~/.local/state}/cljsh/h
   one word per element); an unsupported form such as a regex literal is an error.
 - `cljsh-eval` is a function of the interactive shell only: scripts cannot use it.
 - Window resizes reach the editor within about half a second.
+
+Forms as arguments:
+
+- Only lines that pass through the line editor are rewritten. The up arrow works, and `!!`
+  with `hist_verify` (oh-my-zsh sets it); `r`, `fc -s`, `!!` without `hist_verify` and a form
+  inside an alias's definition are not, and zsh reports its usual pattern error.
+- No forms inside quotes, `$(…)`, backticks, `[[ … ]]` or `(( … ))`. A line with a
+  here-document, or with `case` or a `#` comment inside `$(…)` or a parenthesised group, is
+  left alone as a whole.
+- Forms inside a function body are rewritten when the function is defined with a brace body
+  (`f() { cmd (form) }`), not for a parenthesised body or a body without braces.
+- With `setopt noglob`, or for a command run through `noglob` (directly or through an alias
+  such as `find='noglob find'`), parenthesised words are passed literally and nothing is
+  evaluated.
+- Forms that run at the same time share the process's one current directory: overlapping
+  forms started from different directories, as in `(cd x; cmd (f)) & cmd (g)`, can resolve
+  relative paths against the wrong one.
+- zsh runs a rewritten command, and that is what these see, not the line you typed: `preexec`
+  hooks (the terminal tab title, for one), background-job notices, `functions` and `which`
+  for a function defined at the prompt, other `zshaddhistory` hooks (atuin, histdb), and the
+  up arrow right after a line kept out of history by a leading space (`hist_ignore_space`).
+- The history entry of a line with a form is made when its command finishes, so a line that
+  ends the shell (`exit`, `exec …`) gets none. With `share_history` it reaches the history
+  file, and other tabs, with this tab's next command, or when the shell exits.
+- A `TRAPINT` function of yours that returns 0 would defeat "a failed form stops the line":
+  the command would run without that form's arguments.
 
 ## Tests
 
