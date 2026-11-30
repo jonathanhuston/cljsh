@@ -60,6 +60,10 @@ not listed. Saved from the build ledger before it was deleted.
     or checks for interrupts still runs to the end, as for any Ctrl-C during a quick
     evaluation.
 - The typed-ahead queue is bounded by chunk count (256, roughly 1 MB), not by bytes.
+- Keys typed during an evaluation are echoed by the cooked terminal as they arrive, so the
+  echo can interleave character by character with the evaluation's output (seen as
+  `Ianterraupteda.` for `Interrupted.`; the test was fixed in `56458ec`, the behaviour
+  remains).
 - Leaving a line without evaluating it leaves the edited text on screen.
 
 ## zsh plugin (`cljsh.plugin.zsh`)
@@ -77,7 +81,9 @@ not listed. Saved from the build ledger before it was deleted.
 - A shell request arriving in the 0.25 s kill window after a second Ctrl-C runs before the
   kill.
 - A second Ctrl-C that lands at the zsh prompt, after the visit has ended, flushes the
-  terminal's output queue and could drop unread output in a slow terminal.
+  terminal's output queue and could drop unread output in a slow terminal. The same holds for
+  a Ctrl-C during a shell request (`(sh …)`), which runs with the terminal in its normal
+  mode: output not yet read by the terminal, such as the editor's line end, is discarded.
 - `_cljsh_stop_server` and first load read the pid file without the runtime-directory
   ownership check (only matters for a root shell with `TMPDIR` unset).
 
@@ -110,3 +116,12 @@ than iTerm; the vi keymap beyond the binding existing; other prompt themes; `sud
 sourcing the plugin; iTerm shell-integration marks around visits; a first start that must
 download Maven dependencies and may exceed the 30-second timeout; two subshells starting the
 server at the same instant; NUL bytes in exported variables or in `cljsh-eval` code.
+
+## From stage two
+
+- Two inline forms evaluated at the same moment as a tab's first use (`a (f) | b (g)`) can
+  each launch a server (`_cljsh_ensure_server` takes no lock); one stays until the shell
+  exits. `cljsh-eval` has the same shape.
+- Ctrl-C while the editor is busy (before it reads keys) now waits as a key until it does;
+  the plugin still counts a second Ctrl-C a second later as "ignored" and kills the process. In
+  stage one the first Ctrl-C reached a busy editor as a signal.

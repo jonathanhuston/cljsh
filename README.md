@@ -13,9 +13,9 @@ oh-my-zsh, link the folder in as a custom plugin and add `cljsh` to `plugins=(�
     source <path to cljsh>/cljsh.plugin.zsh                 # in ~/.zshrc
     ln -s <path to cljsh> "$ZSH_CUSTOM/plugins/cljsh"       # or this, for oh-my-zsh
 
-Each tab's process starts on its first `(` (about 1.5 s), uses about 130 MB after a first
-visit and 200 MB after a heavy one, and stops when the tab's shell exits. `exec zsh` (as
-`omz reload` does) keeps it, with its definitions.
+Each tab's process starts on its first `(` or inline form (about 1.5 s), uses about 130 MB
+after a first visit and 200 MB after a heavy one, and stops when the tab's shell exits.
+`exec zsh` (as `omz reload` does) keeps it, with its definitions.
 
 ## Using it
 
@@ -59,28 +59,37 @@ The form is evaluated in the tab's Clojure process, so definitions from `(` line
 A word counts as a form when it is a whole word in argument position (after the command
 word, not an assignment's value or a redirection's target) that starts with `(` after a
 space and ends at its matching `)`, found by Clojure's rules for strings and characters. A
-parenthesised word with no space inside that holds a glob character or a quote (`(foo|bar)`,
-`(*.txt)`, `("a b")`), and anything with text right after it (`(foo|bar)*.txt`, `*(.)`),
-stays a zsh pattern. One valid zsh line changes meaning: `ls (README)`, a pattern matching
-the file `README`, is now a call of `README`. To pass parentheses literally, quote or escape
-them as in plain zsh: `'(+ 1 2)'`, `\(x\)`.
+parenthesised word with no unquoted space inside that holds a glob character or a quote
+(`(foo|bar)`, `(*.txt)`, `("a b")`), and anything with text right after it
+(`(foo|bar)*.txt`, `*(.)`), stays a zsh pattern. A parenthesised single name such as
+`(README)` or `(now)` is a call: plain zsh reads it as glob qualifiers and gives an error
+(unless `bare_glob_qual` is off), so no line that worked before changes. To pass
+parentheses literally, quote or escape them as in plain zsh: `'(+ 1 2)'`, `\(x\)`.
 
 | The form returns | The command receives |
 |---|---|
 | a string | that string as one argument, exactly (spaces, newlines, glob characters, the empty string) |
 | `nil` | no argument |
 | any other single value (number, keyword, symbol, boolean, character, file, path, object) | one argument: its `str` |
-| a vector, list, sequence or set | one argument per element, by these rules; a nested collection or map element as its `pr-str` |
-| a map | one argument: its `pr-str` |
+| a vector, list, sequence or set, a Java array or any other `java.util.Collection` | one argument per element, by these rules (a `nil` element gives none); a nested collection, array or map element as its `pr-str` |
+| a map (a Clojure map or any `java.util.Map`) | one argument: its `pr-str` |
+
+So `(.split "a,b" ",")` gives the two arguments `a` and `b`. Values are passed in full
+whatever `*print-length*` and `*print-level*` are.
 
 What the form prints goes to the terminal, not into the arguments. A form is evaluated when
 its command runs, not when Enter is pressed, so
 `cd reports && invoice (count (sh-lines ls)) leg` counts the files in `reports`, and
 `for f in *.txt; do echo (count $f); done` evaluates once per file. It runs in a subshell,
 so `(cd …)` or `(setenv …)` inside one does not change your shell; use a `(` line for that.
-If a form throws, its error is shown and the rest of the line is abandoned, as with Ctrl-C:
-nothing after it runs, and its command never runs with an argument missing. Ctrl-C during a
-slow form interrupts it the same way. The line on screen and in history is the one you typed.
+
+If a form throws, its error is shown, followed by zsh's own line `zsh: cljsh: form failed`,
+and the command it is an argument of never runs. The rest of the line is abandoned too, as
+with Ctrl-C, wherever the form is in it: in a loop or function, a pipeline segment
+(`gen (bad) | sort > out && deploy out` deploys nothing) or a subshell. A form in a
+background job (`cmd (f) &`) ends only that job, so what you are typing at the prompt is
+kept. Ctrl-C during a slow form interrupts it the same way. The line on screen and in
+history is the one you typed.
 
 ## zsh variables
 
@@ -90,11 +99,18 @@ array a vector of strings, an associative array a map of strings, so `$path` is 
 `$PATH` a string. A variable that is not set is `nil`: `(or $EDITOR "vi")`. One declared but
 not assigned (`typeset x`, `local x`) is set, to `""` (an integer to `0`, an array to `[]`),
 unless the option `typeset_to_unset` is on. Unexported variables, function locals and loop
-variables are seen: the value comes from the shell running the code. A `$name` that is a
-Clojure var or local keeps that meaning, and inside the `sh` forms `$name` is left for zsh to
-expand. Each `$name` is read once per top-level form, before it runs: a function defined with
-`$name` in its body keeps the value from when it was defined, while `(getvar "name")` in the
-body reads it at each call. `$REPLY` is not reliable, since cljsh uses that variable itself.
+variables are seen: the value comes from the shell running the code, read from inside
+cljsh's own functions. So `$argv` and `$ARGC` are an error (they would be cljsh's
+positional parameters, not your function's: copy them first, `args=("$@")`), and variables
+that describe the running function or shell, such as `$funcstack`, `$ZSH_SUBSHELL`,
+`$status` and `$REPLY`, describe cljsh's. A `$name` that is a Clojure var or local keeps
+that meaning, and inside the `sh` forms `$name` is left for zsh to expand. Each `$name` is
+read once per top-level form, before it runs: a function defined with `$name` in its body
+keeps the value from when it was defined, while `(getvar "name")` in the body reads it at
+each call. For the same reason a top-level `(do (defmacro m …) (m $a))` that uses `$name` is
+compiled as one form, so the macro is not yet defined where it is used; split it into two
+forms. `$name` means a zsh variable only while a shell is listening: in `~/.cljshrc` it is an
+ordinary Clojure symbol, as `(let [$x 1] $x)` is everywhere.
 
 ## Settings
 
@@ -137,7 +153,11 @@ Forms as arguments:
   inside an alias's definition are not, and zsh reports its usual pattern error.
 - No forms inside quotes, `$(…)`, backticks, `[[ … ]]` or `(( … ))`. A line with a
   here-document, or with `case` or a `#` comment inside `$(…)` or a parenthesised group, is
-  left alone as a whole.
+  left alone as a whole, and so is a command longer than 1000 characters (all its lines
+  together), which would take the scan too long.
+- A command run through an alias that ends in a reserved word or precommand modifier
+  (`alias t=time`) or in a space (`alias s='sudo '`) is left alone: its parentheses are
+  zsh's.
 - Forms inside a function body are rewritten when the function is defined with a brace body
   (`f() { cmd (form) }`), not for a parenthesised body or a body without braces.
 - With `setopt noglob`, or for a command run through `noglob` (directly or through an alias
@@ -150,11 +170,19 @@ Forms as arguments:
   hooks (the terminal tab title, for one), background-job notices, `functions` and `which`
   for a function defined at the prompt, other `zshaddhistory` hooks (atuin, histdb), and the
   up arrow right after a line kept out of history by a leading space (`hist_ignore_space`).
-- The history entry of a line with a form is made when its command finishes, so a line that
-  ends the shell (`exit`, `exec …`) gets none. With `share_history` it reaches the history
-  file, and other tabs, with this tab's next command, or when the shell exits.
-- A `TRAPINT` function of yours that returns 0 would defeat "a failed form stops the line":
-  the command would run without that form's arguments.
+  With history expansion on the line and no `hist_verify` (`echo !$ (+ 1 2)`), zsh prints
+  the expanded rewritten line, and the history entry keeps the `!$` as typed, which expands
+  differently when recalled.
+- The history entry of a line with a form is made when its command finishes, or, if the
+  shell ends first (`exit`, or the tab closed while the command runs), as it ends; a line
+  that replaces the shell (`exec …`) gets none. With `share_history` or
+  `inc_append_history` the entry reaches the history file (and, with `share_history`, other
+  tabs) with this tab's next command, or when the shell exits; without them, as every entry
+  does, when the shell exits. `hist_ignore_dups` drops a line with a form that repeats the
+  line just before it.
+- An INT trap of yours (`TRAPINT`, `trap … INT`) can let the rest of the line run after a
+  form failed in a pipeline segment or a subshell, since abandoning the line then takes an
+  interrupt. The command with the failed form still never runs.
 
 ## Tests
 
