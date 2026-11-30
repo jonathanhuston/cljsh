@@ -3,6 +3,9 @@
 Each case runs `zsh -f` on a small driver script that sources the scanner, defines a
 stub `_cljsh_arg` and a `show` function that reports its arguments exactly, calls
 `_cljsh_inline_rewrite PREFIX LINE` and, for a rewritten line, evals the result.
+
+A stub `_cljsh_arg` prints what the real one does: the argument encoding, then the marker
+`.` when the form succeeded; on failure, nothing more (perhaps part of the encoding).
 """
 import os
 import shutil
@@ -34,9 +37,12 @@ DRIVER = r"""
 unset HISTFILE
 source "$SCAN_SCANNER" || exit 99
 case $SCAN_STUB in
-  (fixed) _cljsh_arg() { print -rn -- $'xa b\0x\0xc\nd\0x*\0' } ;;
-  (empty) _cljsh_arg() { } ;;
-  (*) _cljsh_arg() { print -rn -- "x$1"$'\0' } ;;  # a form evaluates to its own source
+  (fixed) _cljsh_arg() { print -rn -- $'xa b\0x\0xc\nd\0x*\0.' } ;;
+  (empty) _cljsh_arg() { print -rn -- . } ;;
+  (failed) _cljsh_arg() { return 1 } ;;
+  (cut) _cljsh_arg() { print -rn -- $'xa\0x.'; return 1 } ;;    # lost contact mid-value
+  (unmarked) _cljsh_arg() { print -rn -- $'xa\0' } ;;
+  (*) _cljsh_arg() { print -rn -- "x$1"$'\0.' } ;;  # a form evaluates to its own source
 esac
 alias ng='noglob show'
 alias t=time sp='show ' nc=nocorrect sa='show a'
@@ -309,6 +315,25 @@ class SpliceTests(unittest.TestCase):
 
     def test_splice_under_hostile_options(self):
         self.check(HOSTILE_OPTS)
+
+    def check_failed(self, setopt):
+        # Without the marker the expansion fails: the command does not run, and zsh's own
+        # line names cljsh, not the rewritten text. A variable named cljsh changes nothing.
+        for stub in ("failed", "cut", "unmarked"):
+            for pre in ("", "cljsh=set; "):
+                with self.subTest(stub=stub, setopt=setopt, pre=pre):
+                    status, reply, calls, err = scan(pre + "show a (f 1) b; show after",
+                                                     stub=stub, setopt=setopt)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(calls, [], f"REPLY={reply!r} stderr={err!r}")
+                    self.assertIn("cljsh: form failed", err)
+                    self.assertNotIn("_cljsh_arg", err)
+
+    def test_failed_form(self):
+        self.check_failed("")
+
+    def test_failed_form_under_hostile_options(self):
+        self.check_failed(HOSTILE_OPTS)
 
 
 if __name__ == "__main__":

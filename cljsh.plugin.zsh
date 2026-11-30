@@ -501,7 +501,7 @@ _cljsh_visit() {
   _cljsh_user_options=("${(@kv)options[@]}")
   emulate -L zsh
   setopt localoptions no_multibyte
-  local _cljsh_tty _cljsh_saved _cljsh_conn _cljsh_early_keys=
+  local _cljsh_tty _cljsh_saved _cljsh_conn _cljsh_early_keys= REPLY
   if ! { exec {_cljsh_tty}<>/dev/tty } 2>/dev/null; then
     _cljsh_no_terminal
     return 1
@@ -556,7 +556,7 @@ _cljsh_evaluate() {
   _cljsh_user_options=("${(@kv)options[@]}")
   emulate -L zsh
   setopt localoptions no_multibyte
-  local _cljsh_type=$1 _cljsh_code=$2 _cljsh_conn= _cljsh_out_fd=1
+  local _cljsh_type=$1 _cljsh_code=$2 _cljsh_conn= _cljsh_out_fd=1 REPLY
   {
     _cljsh_ensure_server || return 2
     # Not before: a process started here would hold this copy of a command
@@ -587,20 +587,29 @@ _cljsh_evaluate() {
 # ---------------------------------------------------------------- inline forms
 
 # _cljsh_arg CODE: the value of CODE as arguments (`x`, text, NUL each) on
-# stdout, for the command substitutions of a line rewritten by
-# _cljsh_inline_rewrite. When CODE fails, the command it is an argument of
-# must not run: the process expanding that command's arguments is stopped,
-# with SIGINT if it is the interactive shell (which abandons the line, as
-# Ctrl-C does), else with SIGTERM (a pipeline segment, subshell or background
-# job, ended before its command runs).
+# stdout, then the marker `.`, for the command substitutions of a line
+# rewritten by _cljsh_inline_rewrite. When CODE fails there is no marker, and
+# the expansion of the command's arguments fails, so the command never runs
+# (no signal involved, so no trap can change that). zsh then abandons the rest
+# of the line when the interactive shell is the one expanding; a pipeline
+# segment or a subshell only ends, so when it belongs to the terminal's
+# foreground job the interactive shell is sent SIGINT to abandon the line too,
+# as Ctrl-C would. A background job only ends: an interrupt would throw away
+# what the user is typing at the prompt.
 _cljsh_arg() {
-  _cljsh_evaluate A "$1" && return 0
+  if _cljsh_evaluate A "$1"; then
+    print -rn -- .
+    return 0
+  fi
   local -i _cljsh_status=$?
-  # Braces: this runs with the user's options (ksh_arrays, say).
-  if [[ ${sysparams[ppid]} == $$ ]]; then
-    kill -INT $$
-  else
-    kill -TERM ${sysparams[ppid]}
+  emulate -L zsh
+  if [[ $sysparams[ppid] != $$ ]]; then
+    local -a _cljsh_groups
+    _cljsh_groups=(${=$(ps -o pgid= -o tpgid= -p $sysparams[pid] 2>/dev/null)})
+    if [[ $#_cljsh_groups == 2 && $_cljsh_groups[1] == <1-> &&
+          $_cljsh_groups[1] == $_cljsh_groups[2] ]]; then
+      kill -INT $$ 2>/dev/null
+    fi
   fi
   return _cljsh_status
 }
@@ -618,16 +627,21 @@ _cljsh_forget_typed() {
 # zle-line-finish: when the accepted line has inline forms, zsh runs the
 # rewritten line while the screen keeps the typed one (zle -I first). Records
 # what was typed for _cljsh_addhistory. Not for vared, select and the like.
+# Runs with the user's options, which the scanner reads; leaves the user's
+# variables ($REPLY included) as they were.
 _cljsh_line_finish() {
   [[ $CONTEXT == start || $CONTEXT == cont ]] || return 0
+  local REPLY _cljsh_prefix=
   if [[ $CONTEXT == start ]]; then
     # An empty line (the ( key's) is nothing to look at.
     [[ -n $BUFFER ]] || return 0
     _cljsh_forget_typed
   fi
+  # The lines typed so far for this command, never the rewritten ones zsh holds.
+  if (( ${#_cljsh_typed[@]} )); then _cljsh_prefix=${(F)_cljsh_typed[@]}$'\n'; fi
   _cljsh_typed+=("$BUFFER")
-  if [[ ${CLJSH_INLINE-} != 0 && $BUFFER == *[[:space:]]\(* ]] &&
-     _cljsh_inline_rewrite "$PREBUFFER" "$BUFFER"; then
+  if [[ ${CLJSH_INLINE-} != 0 && $BUFFER == *[$' \t\n']\(* ]] &&
+     _cljsh_inline_rewrite "$_cljsh_prefix" "$BUFFER"; then
     _cljsh_rewritten=1
     zle -I
     BUFFER=$REPLY

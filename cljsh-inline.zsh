@@ -17,16 +17,18 @@
 # to zsh. Every loop moves the cursor on each pass or gives up, so no text can hang the
 # prompt; text longer than _cljsh_scan_limit is not scanned at all.
 
-# PREFIX and TEXT together longer than this many characters are left untouched: the scan
-# of 1000 characters takes under 0.05 s at worst on an Apple-silicon Mac (see the stage-two fix
-# report), and the time grows faster than the length.
+# PREFIX and TEXT together longer than this many characters are left untouched: the
+# scan of 1000 characters takes under 0.05 s at worst on an Apple-silicon Mac, and the
+# time grows faster than the length.
 typeset -gi _cljsh_scan_limit=1000
 
 # _cljsh_inline_rewrite PREFIX TEXT
 #   PREFIX is what zsh has already accepted of an unfinished command, or empty. Sets
 #   REPLY to TEXT with each inline form that starts inside TEXT replaced by a splice of
-#   the output of `_cljsh_arg FORM` (the argument encoding: `x`, text, NUL per argument).
-#   Returns 0 if at least one form was replaced; otherwise 1 with REPLY equal to TEXT.
+#   the output of `_cljsh_arg FORM`: the argument encoding (`x`, text, NUL per argument),
+#   then the marker `.` if the form succeeded. Without the marker the expansion fails,
+#   so the command does not run. Returns 0 if at least one form was replaced; otherwise
+#   1 with REPLY equal to TEXT.
 _cljsh_inline_rewrite() {
   local _cljsh_ic=0 _cljsh_glob=1
   [[ -o interactivecomments ]] && _cljsh_ic=1
@@ -134,9 +136,14 @@ _cljsh_inline_rewrite() {
   for (( _cljsh_k = 1; _cljsh_k < $#_cljsh_forms; _cljsh_k += 2 )); do
     _cljsh_out+=${(j::)_cljsh_c[_cljsh_i,_cljsh_forms[_cljsh_k]-1]}
     _cljsh_quote "${(j::)_cljsh_c[_cljsh_forms[_cljsh_k],_cljsh_forms[_cljsh_k+1]]}"
-    # Prefixing a NUL makes the split an array even for empty output (zero arguments);
-    # :# then drops the empty elements, and #x strips each argument's marker.
-    _cljsh_out+='"${(@)${(@)${(@0)${:-${(#):-0}$(_cljsh_arg '$_cljsh_q')}}:#}#x}"'
+    # From the inside out: a NUL, then the output. (M):# keeps that only if it ends in a
+    # NUL and the marker (a value cut short cannot: each argument starts with x), else
+    # it is empty, and :? then fails the expansion, with zsh's message `cljsh: form
+    # failed` (taken from the unset variable cljsh; one set by the user cannot make the
+    # value non-empty, :+ empties it). %. drops the marker; the leading NUL makes the
+    # split an array even with zero arguments; :# drops the empty elements, and #x
+    # strips each argument's x.
+    _cljsh_out+='"${(@)${(@)${(@0)${${${${(M)${:-${(#):-0}$(_cljsh_arg '$_cljsh_q')}:#*${(#):-0}.}:-${${cljsh:?form failed}:+}}:?cljsh: form failed}%.}}:#}#x}"'
     _cljsh_i=_cljsh_forms[_cljsh_k+1]+1
   done
   _cljsh_out+=${(j::)_cljsh_c[_cljsh_i,_cljsh_n]}

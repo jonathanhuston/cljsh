@@ -102,6 +102,15 @@ class InlineTests(unittest.TestCase):
         form(z, "def inl-x 41)", "=> "); z.wait_for_match(r"(?m)^#'user/inl-x$"); z.wait_for_prompt()
         self.run_line("argshow (inc inl-x)", ['n=1 "42"'])
 
+    def assert_failure_shown(self):
+        """The form's error and zsh's short line for the failed expansion are on screen,
+        and nothing shows the rewritten text or a signal notice."""
+        text = self.z.text()
+        self.assertIn("Divide by zero", text)
+        self.assertRegex(text, r"(?m)^zsh: cljsh: form failed$")
+        for leak in ("_cljsh_arg", "terminated", "interrupt"):
+            self.assertNotIn(leak, text)
+
     def test_failed_form_stops_the_line(self):
         z = self.z
         z.send("argshow NOT-RUN (/ 1 0); echo also-not-run\r")
@@ -109,18 +118,95 @@ class InlineTests(unittest.TestCase):
         self.run_line("echo alive", ["alive"])
         self.assert_no_line(r"(?m)^n=")
         self.assert_no_line(r"(?m)^also-not-run$")
+        self.assert_failure_shown()
 
-    def test_failed_form_in_pipeline_and_background(self):
+    def test_failed_form_of_an_external_command(self):
         z = self.z
-        self.run_line("argshow p (/ 1 0) | cat; echo after-pipe", ["after-pipe"])
-        self.assertIn("Divide by zero", z.text())
-        z.clear()
-        z.send("argshow b (/ 1 0) &\r"); z.wait_for_prompt()
-        z.pump(2)
-        # The background job's form failed with its message shown.
-        self.assertIn("Divide by zero", z.text())
+        z.send("/bin/echo NOT-RUN (/ 1 0); echo also-not-run\r")
+        z.wait_for("Divide by zero"); z.wait_for_prompt()
         self.run_line("echo alive", ["alive"])
+        self.assert_no_line(r"(?m)^NOT-RUN")
+        self.assert_no_line(r"(?m)^also-not-run$")
+
+    def test_failed_form_in_a_loop_and_a_function(self):
+        z = self.z
+        z.send("for i in 1 2; do argshow $i (/ 1 0); echo loop-body; done; echo after-loop\r")
+        z.wait_for("Divide by zero"); z.wait_for_prompt()
+        self.run_line("inlfail() { argshow (/ 1 0); echo in-fn }", [])
+        z.send("inlfail; echo after-fn\r"); z.wait_for_prompt()
+        self.run_line("echo alive", ["alive"])
+        for no in ("n=", "loop-body$", "after-loop$", "in-fn$", "after-fn$"):
+            self.assert_no_line(r"(?m)^" + no)
+
+    def test_failed_form_in_a_pipeline(self):
+        z = self.z
+        z.send("argshow p (/ 1 0) | cat && echo chained-ran\r")
+        z.wait_for("Divide by zero"); z.wait_for_prompt()
+        z.send("argshow p (/ 1 0) | cat; echo after-pipe\r")
+        z.wait_for_match(r"(?s)Divide by zero.*Divide by zero"); z.wait_for_prompt()
+        self.run_line("echo alive", ["alive"])
+        for no in ("n=", "chained-ran$", "after-pipe$"):
+            self.assert_no_line(r"(?m)^" + no)
+        self.assert_failure_shown()
+
+    def test_failed_form_in_a_subshell(self):
+        z = self.z
+        z.send("true; ( argshow (/ 1 0); echo in ); echo after-subshell\r")
+        z.wait_for("Divide by zero"); z.wait_for_prompt()
+        self.run_line("echo alive", ["alive"])
+        for no in ("n=", "in$", "after-subshell$"):
+            self.assert_no_line(r"(?m)^" + no)
+        self.assert_failure_shown()
+
+    def test_failed_form_in_the_background(self):
+        # Only the job stops: what is being typed at the prompt meanwhile is kept.
+        z = self.z
+        z.send("argshow b (do (Thread/sleep 1500) (/ 1 0)) &\r"); z.wait_for_prompt()
+        z.send("echo typed-meanwhile")
+        z.wait_for("Divide by zero", timeout=10)
+        z.pump(1)
+        z.send("\r")
+        z.wait_for_match(line("typed-meanwhile")); z.wait_for_prompt()
         self.assert_no_line(r"(?m)^n=")
+        self.assertNotIn("_cljsh_arg", z.text())
+
+    def test_failed_form_under_int_traps(self):
+        # No INT trap lets the command run: its expansion fails without a signal.
+        z = self.z
+        for setup, undo in (("TRAPINT() { return 0 }", "unfunction TRAPINT"),
+                            ("trap '' INT", "trap - INT"),
+                            ("trap 'echo trapped' INT", "trap - INT")):
+            with self.subTest(trap=setup):
+                z.clear()
+                try:
+                    self.run_line(setup, [])
+                    z.send("argshow before (/ 1 0) after; echo next-ran\r")
+                    z.wait_for("Divide by zero"); z.wait_for_prompt()
+                    z.send("argshow p (/ 1 0) | cat\r")
+                    z.wait_for_match(r"(?s)Divide by zero.*Divide by zero"); z.wait_for_prompt()
+                    self.run_line("echo alive", ["alive"])
+                    self.assert_no_line(r"(?m)^n=")
+                    self.assert_no_line(r"(?m)^next-ran$")
+                finally:
+                    self.run_line(undo, [])
+
+    def test_reply_is_kept(self):
+        self.run_line("REPLY=keep", [])
+        self.run_line("true && (true)", [])               # scanned, not rewritten
+        self.run_line("argshow (+ 1 2)", ['n=1 "3"'])     # rewritten
+        self.run_line("cljsh-eval nil", ["nil"])
+        self.run_line('print -r -- "R=$REPLY"', ["R=keep"])
+
+    def test_form_after_a_line_with_a_case_word(self):
+        # The scanner is given the typed earlier lines, not the rewritten ones (in which
+        # the source of `upper-case` would read as a zsh `case`).
+        z = self.z
+        z.send("for f in a b; do\r"); z.wait_for_match(r"(?m)^for> $|^for>$")
+        z.send("  argshow (clojure.string/upper-case $f)\r"); z.wait_for_match(r"(?m)^for> $|^for>$")
+        z.send("  argshow (count $f)\r"); z.wait_for_match(r"(?m)^for> $|^for>$")
+        self.run_line("done", ['n=1 "A"', 'n=1 "B"'])
+        self.assertEqual(2, len(re.findall(r'(?m)^n=1 "1"$', z.text())), z._dump())
+        self.assertNotIn("number expected", z.text())
 
     def test_evaluated_when_the_command_runs(self):
         self.run_line("mkdir -p $TMPDIR/inl && touch $TMPDIR/inl/{a,b,c}", [])
