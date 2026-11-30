@@ -13,6 +13,8 @@ autoload -Uz add-zsh-hook
 typeset -g CLJSH_HOME=${${(%):-%x}:A:h}
 typeset -g _cljsh_pid _cljsh_sock
 
+source $CLJSH_HOME/cljsh-inline.zsh || return 1
+
 # ---------------------------------------------------------------- messages
 
 # Print a line on the terminal (stderr when there is none), never on stdout.
@@ -334,9 +336,9 @@ _cljsh_handle_request() {
   _cljsh_send_frame $_cljsh_conn "R $_cljsh_id $_cljsh_status" "$_cljsh_out" 2>/dev/null
 }
 
-# The frame loop of one connection, in mode `eval` (output to fds 1 and 2) or
-# `visit` (output to the terminal). Returns the D status, or 2 after saying
-# contact was lost.
+# The frame loop of one connection, in mode `eval` (output to fds 1 and 2, or
+# to fd $_cljsh_out_fd instead of 1 when the caller sets it) or `visit` (output
+# to the terminal). Returns the D status, or 2 after saying contact was lost.
 #
 # A visit also relays keys from the raw terminal ($_cljsh_tty, whose normal
 # settings are $_cljsh_saved) as I frames and window size changes as W frames,
@@ -421,7 +423,7 @@ _cljsh_converse() {
     case $_cljsh_fields[1] in
       O)
         if [[ $_cljsh_cmode == eval ]]; then
-          [[ $_cljsh_fields[2] == 2 ]] && _cljsh_to=2 || _cljsh_to=1
+          [[ $_cljsh_fields[2] == 2 ]] && _cljsh_to=2 || _cljsh_to=${_cljsh_out_fd:-1}
         else
           _cljsh_to=$_cljsh_tty
         fi
@@ -476,6 +478,8 @@ _cljsh_paren() {
 _cljsh_precmd() {
   local -i _cljsh_status=$?
   _cljsh_put_hook_first
+  _cljsh_add_typed_history
+  _cljsh_forget_typed
   if (( ${_cljsh_pending:-0} )); then
     _cljsh_pending=0
     _cljsh_visit
@@ -540,31 +544,125 @@ _cljsh_visit() {
 # Evaluate the arguments, joined with spaces, as Clojure in this shell's
 # process. Results go to stdout, errors to stderr; status 1 on an exception.
 cljsh-eval() {
+  _cljsh_evaluate E "${(j: :)@}"
+}
+
+# _cljsh_evaluate TYPE CODE: evaluate CODE in this shell's process with a frame
+# of type TYPE, E (cljsh-eval) or A (_cljsh_arg), relaying its output. Status
+# 0, 1 on an exception, 130 when interrupted, 2 without contact. For A only the
+# arguments go to stdout; everything else goes to stderr.
+_cljsh_evaluate() {
   local -A _cljsh_user_options
   _cljsh_user_options=("${(@kv)options[@]}")
   emulate -L zsh
   setopt localoptions no_multibyte
-  local _cljsh_code=${(j: :)@} _cljsh_conn
-  _cljsh_ensure_server || return 2
-  if ! zsocket $_cljsh_sock 2>/dev/null; then
-    _cljsh_lost_contact
-    return 2
-  fi
-  _cljsh_conn=$REPLY
+  local _cljsh_type=$1 _cljsh_code=$2 _cljsh_conn= _cljsh_out_fd=1
   {
-    _cljsh_context
-    if _cljsh_send_frame $_cljsh_conn E "$_cljsh_code"$'\0'"$REPLY" 2>/dev/null; then
-      _cljsh_converse $_cljsh_conn eval
-    else
+    _cljsh_ensure_server || return 2
+    # Not before: a process started here would hold this copy of a command
+    # substitution's pipe open, and the substitution would never end.
+    [[ $_cljsh_type == A ]] && exec {_cljsh_out_fd}>&1
+    if ! zsocket $_cljsh_sock 2>/dev/null; then
       _cljsh_lost_contact
       return 2
     fi
+    _cljsh_conn=$REPLY
+    _cljsh_context
+    if ! _cljsh_send_frame $_cljsh_conn $_cljsh_type "$_cljsh_code"$'\0'"$REPLY" 2>/dev/null; then
+      _cljsh_lost_contact
+      return 2
+    fi
+    # Shell requests (sh) write to fd 1 too: for A that is stderr.
+    if [[ $_cljsh_type == A ]]; then
+      _cljsh_converse $_cljsh_conn eval >&2
+    else
+      _cljsh_converse $_cljsh_conn eval
+    fi
   } always {
-    exec {_cljsh_conn}>&-
+    [[ -n $_cljsh_conn ]] && exec {_cljsh_conn}>&-
+    (( _cljsh_out_fd != 1 )) && exec {_cljsh_out_fd}>&-
   }
 }
 
+# ---------------------------------------------------------------- inline forms
+
+# _cljsh_arg CODE: the value of CODE as arguments (`x`, text, NUL each) on
+# stdout, for the command substitutions of a line rewritten by
+# _cljsh_inline_rewrite. When CODE fails, the command it is an argument of
+# must not run: the process expanding that command's arguments is stopped,
+# with SIGINT if it is the interactive shell (which abandons the line, as
+# Ctrl-C does), else with SIGTERM (a pipeline segment, subshell or background
+# job, ended before its command runs).
+_cljsh_arg() {
+  _cljsh_evaluate A "$1" && return 0
+  local -i _cljsh_status=$?
+  # Braces: this runs with the user's options (ksh_arrays, say).
+  if [[ ${sysparams[ppid]} == $$ ]]; then
+    kill -INT $$
+  else
+    kill -TERM ${sysparams[ppid]}
+  fi
+  return _cljsh_status
+}
+
+# The lines typed for the command being entered (one per accepted line of an
+# unfinished command), and whether any of them was rewritten.
+typeset -ga _cljsh_typed
+typeset -gi _cljsh_rewritten
+
+_cljsh_forget_typed() {
+  _cljsh_typed=()
+  _cljsh_rewritten=0
+}
+
+# zle-line-finish: when the accepted line has inline forms, zsh runs the
+# rewritten line while the screen keeps the typed one (zle -I first). Records
+# what was typed for _cljsh_addhistory. Not for vared, select and the like.
+_cljsh_line_finish() {
+  [[ $CONTEXT == start || $CONTEXT == cont ]] || return 0
+  if [[ $CONTEXT == start ]]; then
+    # An empty line (the ( key's) is nothing to look at.
+    [[ -n $BUFFER ]] || return 0
+    _cljsh_forget_typed
+  fi
+  _cljsh_typed+=("$BUFFER")
+  if [[ $CLJSH_INLINE != 0 && $BUFFER == *[[:space:]]\(* ]] &&
+     _cljsh_inline_rewrite "$PREBUFFER" "$BUFFER"; then
+    _cljsh_rewritten=1
+    zle -I
+    BUFFER=$REPLY
+  fi
+  return 0
+}
+
+# zshaddhistory: a command with a rewritten line goes into history as typed.
+# The rewritten line is kept out (status 1), but zsh keeps it as the newest
+# entry until the next history entry is made, so the typed text is added by
+# _cljsh_precmd, after the command: that also drops the rewritten line.
+_cljsh_addhistory() {
+  local -i _cljsh_ignore_space=0 _cljsh_was_rewritten=$_cljsh_rewritten
+  [[ -o hist_ignore_space ]] && _cljsh_ignore_space=1
+  emulate -L zsh
+  local _cljsh_text=${(F)_cljsh_typed}
+  _cljsh_forget_typed
+  (( _cljsh_was_rewritten )) || return 0
+  if [[ $_cljsh_text != ' '* ]] || (( ! _cljsh_ignore_space )); then
+    typeset -g _cljsh_history_due=$_cljsh_text
+  fi
+  return 1
+}
+
+# Add the typed text _cljsh_addhistory left, if any, to history.
+_cljsh_add_typed_history() {
+  (( ${+_cljsh_history_due} )) || return 0
+  print -sr -- "$_cljsh_history_due"
+  unset _cljsh_history_due
+}
+
 add-zsh-hook zshexit _cljsh_zshexit
+add-zsh-hook zshaddhistory _cljsh_addhistory
+autoload -Uz add-zle-hook-widget
+add-zle-hook-widget line-finish _cljsh_line_finish
 _cljsh_put_hook_first
 zle -N cljsh-paren _cljsh_paren
 bindkey -M emacs '(' cljsh-paren
