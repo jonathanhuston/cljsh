@@ -5,6 +5,15 @@ Clojure at the zsh prompt: type `(` on an empty prompt and you get a rebel-readl
 zsh stays the shell, and the Clojure code can see and change it: its directory, its
 environment, and commands run in the real shell with your aliases and functions.
 
+A Clojure form can also be an argument of an ordinary command, `invoice (+ 1234 5555) leg`,
+and Clojure code can read zsh variables as `$name`.
+
+**Status.** A personal project. It has only been run on macOS, with zsh 5.9 in iTerm under
+oh-my-zsh and powerlevel10k; nothing has been tried on Linux or in other terminals. It hooks
+into the zsh line editor, including a check on every line you enter, so try it in one tab
+first (`source <path to cljsh>/cljsh.plugin.zsh`) before adding it to `~/.zshrc`, and read
+[Known limits](#known-limits). `CLJSH_INLINE=0` turns the forms-as-arguments part off.
+
 ## Install
 
 Needs zsh, the Clojure CLI and Java 22 or later. Add one line to `~/.zshrc`, or, with
@@ -200,3 +209,9 @@ Forms as arguments:
 
 The end-to-end tests drive zsh in a pseudo-terminal. `CLJSH_E2E_REAL=1` adds a run with your
 own startup files, which write their usual caches; only your zsh history is kept apart.
+
+## License
+
+Copyright © 2026 Jonathan Huston
+
+Distributed under the Eclipse Public License, version 1.0. See [LICENSE](LICENSE).
